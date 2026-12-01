@@ -1,6 +1,7 @@
 package runtimeartifact
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -27,7 +28,7 @@ func TestSignatureUsesOwnerKeyAndOriginalNumericPrecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	public := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	m := map[string]any{"exact": json.Number("9007199254740993"), "scope": "<pack>"}
+	m := map[string]any{"exact": json.Number("9007199254740993"), "scope": "<pack>", "archive": map[string]any{"sha256": strings.Repeat("a", 64), "size": 1234}}
 	signed, err := CanonicalJSON(m)
 	if err != nil {
 		t.Fatal(err)
@@ -49,5 +50,14 @@ func TestSignatureUsesOwnerKeyAndOriginalNumericPrecision(t *testing.T) {
 	altered := []byte(strings.Replace(string(data), "9007199254740993", "9007199254740992", 1))
 	if _, err := Verify(altered, "fixture-owner", public); err == nil {
 		t.Fatal("changed number accepted")
+	}
+	for _, replacement := range [][2]string{{strings.Repeat("a", 64), strings.Repeat("b", 64)}, {`"size":1234`, `"size":1235`}} {
+		altered := []byte(strings.Replace(string(data), replacement[0], replacement[1], 1))
+		if bytes.Equal(altered, data) {
+			t.Fatal("archive mutation did not change fixture")
+		}
+		if _, err := Verify(altered, "fixture-owner", public); err == nil {
+			t.Fatal("changed archive hash/size accepted")
+		}
 	}
 }
