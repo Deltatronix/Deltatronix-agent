@@ -104,7 +104,7 @@ func unpackNativeArchive(data []byte, dest string) error {
 		if h.Size < 0 || total > 256<<20 {
 			return errors.New("native archive exceeds limit")
 		}
-		if name != "shape-native" && name != "replicad_single.wasm" && !strings.HasPrefix(name, "LICENSES/") && name != "NOTICE" && name != "provenance.json" {
+		if name != "shape-native" && name != "replicad_single.wasm" && name != "planegcs.wasm" && !strings.HasPrefix(name, "LICENSES/") && name != "NOTICE" && name != "provenance.json" {
 			return fmt.Errorf("unexpected native archive entry %s", name)
 		}
 		path := filepath.Join(dest, name)
