@@ -21,6 +21,9 @@ import (
 const nativeReleasePublicKey = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAU4pbMm0KUIuKkVLCERYuit0E2SfeDP+vou0VJNkWfFY=\n-----END PUBLIC KEY-----\n"
 const nativeReleaseKeyID = "shape-native-release-2026-11"
 
+const nativeTextFont = "Inter-Regular.ttf"
+const nativeTextFontLicense = "LICENSES/Inter-OFL.txt"
+
 func hashNative(data []byte) string { h := sha256.Sum256(data); return hex.EncodeToString(h[:]) }
 
 // Shared signing representation; release keys remain scoped to their domain owner.
@@ -79,6 +82,7 @@ func unpackNativeArchive(data []byte, dest string) error {
 	defer gz.Close()
 	tr := tar.NewReader(io.LimitReader(gz, 256<<20))
 	total := int64(0)
+	fontPresent, fontLicensePresent := false, false
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -91,7 +95,7 @@ func unpackNativeArchive(data []byte, dest string) error {
 		if name == "" || filepath.IsAbs(name) || strings.Contains(name, "\\") || filepath.Clean(name) != name || strings.HasPrefix(name, "../") {
 			return errors.New("unsafe native archive path")
 		}
-		if h.Typeflag == tar.TypeDir {
+		if h.Typeflag == tar.TypeDir && name != nativeTextFont && name != nativeTextFontLicense {
 			if err := os.MkdirAll(filepath.Join(dest, name), 0755); err != nil {
 				return err
 			}
@@ -104,7 +108,7 @@ func unpackNativeArchive(data []byte, dest string) error {
 		if h.Size < 0 || total > 256<<20 {
 			return errors.New("native archive exceeds limit")
 		}
-		if name != "shape-native" && name != "replicad_single.wasm" && name != "planegcs.wasm" && !strings.HasPrefix(name, "LICENSES/") && name != "NOTICE" && name != "provenance.json" {
+		if name != "shape-native" && name != "replicad_single.wasm" && name != "planegcs.wasm" && name != nativeTextFont && !strings.HasPrefix(name, "LICENSES/") && name != "NOTICE" && name != "provenance.json" {
 			return fmt.Errorf("unexpected native archive entry %s", name)
 		}
 		path := filepath.Join(dest, name)
@@ -124,12 +128,18 @@ func unpackNativeArchive(data []byte, dest string) error {
 		if err := errors.Join(copyErr, closeErr); err != nil {
 			return err
 		}
+		fontPresent = fontPresent || name == nativeTextFont
+		fontLicensePresent = fontLicensePresent || name == nativeTextFontLicense
 	}
 	for _, name := range []string{"shape-native", "replicad_single.wasm"} {
 		info, err := os.Stat(filepath.Join(dest, name))
 		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("native archive missing %s", name)
 		}
+	}
+	// Both optional members share the owner-signed archive's hash identity.
+	if fontPresent != fontLicensePresent {
+		return errors.New("native archive must pair Inter-Regular.ttf with LICENSES/Inter-OFL.txt")
 	}
 	return nil
 }
