@@ -17,7 +17,7 @@ func validateNativeOccupancy(p *nativePayload, total int64) error {
 	return validateNativeAssembly(p, total)
 }
 
-// Occupancy uses v2's geometry closure, but separately admits its v4 action.
+// Contract v4 occupancy and both v5 actions share this retained wire envelope.
 func unmarshalNativeRetainedAssembly(data []byte, p *nativePayload) error {
 	var wire map[string]any
 	if json.Unmarshal(data, &wire) != nil || !nativeExactFields(wire, []string{"contractVersion", "targetKind", "requestId", "documentId", "version", "snapshotId", "document", "configurationId", "operation", "limits", "assemblyLimits", "sourceDocuments", "assets", "closureHash", "lease", "runtime"}) || !nativeSummaryCount(wire["version"], 9007199254740991) {
