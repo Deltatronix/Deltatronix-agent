@@ -492,7 +492,10 @@ func (a *agent) probeAndAdvertise() {
 		frame["chat"] = map[string]any{"model": a.settings.ChatModel, "contextTokens": a.settings.ChatContextTokens, "bytesPerToken": bytesPerToken}
 	}
 	if nativeAvailable {
-		caps = append(caps, "shape.native.v1", "shape.assembly.v1", "shape.pcb-fit.v1", "shape.assembly.occupancy.v1")
+		caps = append(caps,
+			"shape.native.v1", "shape.assembly.v1", "shape.pcb-fit.v1",
+			"shape.assembly.occupancy.v1", "shape.assembly.configured.v1",
+		)
 	}
 	frame["capabilities"] = caps
 	log.Printf("advertising capabilities: %v", caps)

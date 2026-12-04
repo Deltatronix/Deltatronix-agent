@@ -188,8 +188,8 @@ func (p *nativePayload) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &version); err != nil {
 		return err
 	}
-	if version.ContractVersion == 4 {
-		return unmarshalNativeOccupancy(data, p)
+	if version.ContractVersion == 4 || version.ContractVersion == configuredAssemblyContract {
+		return unmarshalNativeRetainedAssembly(data, p)
 	}
 	if version.ContractVersion != 3 {
 		return json.Unmarshal(data, (*payload)(p))
@@ -255,7 +255,7 @@ func (a *agent) rejectMalformedNativeJob(jobID string, payload []byte) {
 	var version struct {
 		ContractVersion int `json:"contractVersion"`
 	}
-	if json.Unmarshal(payload, &version) != nil || (version.ContractVersion != 3 && version.ContractVersion != 4) {
+	if json.Unmarshal(payload, &version) != nil || (version.ContractVersion != 3 && version.ContractVersion != 4 && version.ContractVersion != configuredAssemblyContract) {
 		return
 	}
 	if json.Unmarshal(payload, &identity) != nil {
@@ -274,6 +274,8 @@ func (a *agent) rejectMalformedNativeJob(jobID string, payload []byte) {
 	message := "Malformed PCB fit assignment"
 	if version.ContractVersion == 4 {
 		message = "Malformed assembly occupancy assignment"
+	} else if version.ContractVersion == configuredAssemblyContract {
+		message = "Malformed configured assembly assignment"
 	}
 	a.send(map[string]any{"type": "job.result", "jobId": jobID, "leaseId": identity.Lease.ID, "ok": false, "error": message})
 }
