@@ -62,7 +62,6 @@ func validateNativeConfiguredAssembly(p *nativePayload, total int64) error {
 		size             int64
 	}
 	bindings := map[sourceKey]binding{}
-	namedAssembly := false
 	for _, source := range p.SourceDocuments {
 		if int64(source.Version) > maxWireVersion {
 			return errors.New("invalid configured assembly source identity")
@@ -73,10 +72,6 @@ func validateNativeConfiguredAssembly(p *nativePayload, total int64) error {
 			return errors.New("configured source variants disagree on the saved snapshot")
 		}
 		bindings[key] = pinned
-		namedAssembly = namedAssembly || (source.Kind == "assembly" && source.ConfigurationID != nil)
-	}
-	if !namedAssembly {
-		return errors.New("configured assignment requires a named assembly source")
 	}
 	return nil
 }

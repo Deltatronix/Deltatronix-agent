@@ -64,7 +64,7 @@ func TestNativeOccupancyRejectsWrongActionPolicyScopeAndAmbiguousWire(t *testing
 		"v2 action":       func(p *nativePayload) { p.Operation = json.RawMessage(`{"kind":"assembly-verify"}`) },
 		"extra action":    func(p *nativePayload) { p.Operation = json.RawMessage(`{"kind":"assembly-occupancy","format":"json"}`) },
 		"wrong version":   func(p *nativePayload) { p.ContractVersion = 2 },
-		"unknown version": func(p *nativePayload) { p.ContractVersion = 5 },
+		"unknown version": func(p *nativePayload) { p.ContractVersion = 6 },
 		"lease expired":   func(p *nativePayload) { p.Lease.ExpiresAt = time.Now().Add(-time.Minute).UnixMilli() },
 		"invalid request": func(p *nativePayload) { p.RequestID = "../request" },
 		"changed source":  func(p *nativePayload) { p.SourceDocuments[0].Version++ },
@@ -260,8 +260,13 @@ func TestNativeOccupancyCapabilityRequiresSupportedSandbox(t *testing.T) {
 			if err := wsjson.Read(ctx, conn, &frame); err != nil {
 				t.Fatal(err)
 			}
-			if slices.Contains(frame.Capabilities, "shape.assembly.occupancy.v1") != ready || slices.Contains(frame.Capabilities, "shape.native.v1") != ready || slices.Contains(frame.Capabilities, "shape.assembly.v1") != ready || slices.Contains(frame.Capabilities, "shape.pcb-fit.v1") != ready {
-				t.Fatalf("capability without supported sandbox %v", frame.Capabilities)
+			for _, capability := range []string{
+				"shape.native.v1", "shape.assembly.v1", "shape.pcb-fit.v1",
+				"shape.assembly.occupancy.v1", "shape.assembly.configured.v1",
+			} {
+				if slices.Contains(frame.Capabilities, capability) != ready {
+					t.Fatalf("unexpected %s capability on this sandbox: %v", capability, frame.Capabilities)
+				}
 			}
 		})
 	}

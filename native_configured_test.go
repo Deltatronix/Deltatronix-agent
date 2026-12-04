@@ -57,7 +57,6 @@ func TestNativeConfiguredAcceptsOneSavedChildAtTwoVariants(t *testing.T) {
 
 func TestNativeConfiguredRefusesAmbiguousPinsAndOperations(t *testing.T) {
 	cases := map[string]func(*nativePayload){
-		"default only":                 func(p *nativePayload) { p.SourceDocuments = p.SourceDocuments[:1] },
 		"root configuration":           func(p *nativePayload) { p.ConfigurationID = p.SourceDocuments[1].ConfigurationID },
 		"contradictory snapshot alias": func(p *nativePayload) { p.SourceDocuments[1].SnapshotID = "another-pin" },
 		"contradictory hash alias":     func(p *nativePayload) { p.SourceDocuments[1].Document.Hash = strings.Repeat("a", 64) },
@@ -118,5 +117,14 @@ func TestNativeConfiguredSeparatesVerificationAndJSONOutput(t *testing.T) {
 	}
 	if _, err := verifyNativeOutput(occupancyOutputFrames(occupancy, summary), occupancy, dir); err == nil {
 		t.Fatal("configured occupancy accepted missing JSON output")
+	}
+}
+
+func TestNativeConfiguredAcceptsClosureWithoutSuppressedSources(t *testing.T) {
+	p := configuredAssemblyWireFixture(t, "assembly-verify")
+	p.SourceDocuments = p.SourceDocuments[:1]
+	p.ClosureHash, _ = nativeAssemblyClosureHash(p)
+	if err := validateNativePayload(p); err != nil {
+		t.Fatal(err)
 	}
 }
