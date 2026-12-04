@@ -26,6 +26,61 @@ func nativeSourceMetadata(source nativeSourceDocument) map[string]any {
 	return map[string]any{"kind": source.Kind, "id": source.ID, "version": source.Version, "snapshotId": source.SnapshotID, "hash": source.Document.Hash, "size": source.Document.Size, "configurationId": source.ConfigurationID}
 }
 
+const configuredAssemblyContract = 5
+
+func (p *nativePayload) isAssembly() bool {
+	return p.ContractVersion == 2 || p.ContractVersion == 4 || p.ContractVersion == configuredAssemblyContract
+}
+
+func (p *nativePayload) isAssemblyOccupancy() bool {
+	if p.ContractVersion == 4 {
+		return true
+	}
+	if p.ContractVersion != configuredAssemblyContract {
+		return false
+	}
+	var operation struct {
+		Kind string `json:"kind"`
+	}
+	return json.Unmarshal(p.Operation, &operation) == nil && operation.Kind == "assembly-occupancy"
+}
+
+func validateNativeConfiguredAssembly(p *nativePayload, total int64) error {
+	const maxWireVersion = 9007199254740991
+	if !nativeIDPattern.MatchString(p.RequestID) || !nativeIDPattern.MatchString(p.Lease.ID) || int64(p.Version) > maxWireVersion {
+		return errors.New("invalid configured assembly request identity")
+	}
+	if err := validateNativeAssembly(p, total); err != nil {
+		return err
+	}
+	type sourceKey struct {
+		kind, id string
+		version  int
+	}
+	type binding struct {
+		snapshotID, hash string
+		size             int64
+	}
+	bindings := map[sourceKey]binding{}
+	namedAssembly := false
+	for _, source := range p.SourceDocuments {
+		if int64(source.Version) > maxWireVersion {
+			return errors.New("invalid configured assembly source identity")
+		}
+		key := sourceKey{source.Kind, source.ID, source.Version}
+		pinned := binding{source.SnapshotID, source.Document.Hash, source.Document.Size}
+		if previous, exists := bindings[key]; exists && previous != pinned {
+			return errors.New("configured source variants disagree on the saved snapshot")
+		}
+		bindings[key] = pinned
+		namedAssembly = namedAssembly || (source.Kind == "assembly" && source.ConfigurationID != nil)
+	}
+	if !namedAssembly {
+		return errors.New("configured assignment requires a named assembly source")
+	}
+	return nil
+}
+
 func validateNativeAssembly(p *nativePayload, total int64) error {
 	if len(p.Assets) > 256 {
 		return errors.New("native assembly asset limit exceeded")
@@ -34,7 +89,7 @@ func validateNativeAssembly(p *nativePayload, total int64) error {
 		return errors.New("invalid native assembly identity")
 	}
 	kind := "assembly-verify"
-	if p.ContractVersion == 4 {
+	if p.isAssemblyOccupancy() {
 		kind = "assembly-occupancy"
 	}
 	var operation map[string]any
@@ -145,10 +200,11 @@ func validateNativeAssemblySummary(p *nativePayload, summary map[string]any) err
 		}
 	}
 	states, ok := summary["states"].(map[string]any)
-	if !ok || len(states) != 0 || (p.ContractVersion != 4 && summary["file"] != nil) {
+	occupancy := p.isAssemblyOccupancy()
+	if !ok || len(states) != 0 || (!occupancy && summary["file"] != nil) {
 		return errors.New("assembly verification cannot return feature states or export files")
 	}
-	if p.ContractVersion == 4 {
+	if occupancy {
 		if !nativeSummaryCount(summary["resultSize"], 8<<20) || summary["resultSize"].(float64) <= 0 {
 			return errors.New("invalid native occupancy result size")
 		}
