@@ -663,3 +663,28 @@ The Backend controller is not mounted in production, and its service has no
 default execution policy. This fixture command is not deployed host acceptance,
 production runtime distribution, paid execution, document saving, hard process
 memory confinement or final engineering readiness.
+
+## Paired Pack foam fabrication
+
+The paired Agent reads `pack-foam-runner.json` from its existing config directory
+after the authenticated gateway config arrives. An installer supplies independent
+approval for exactly one `apiUrl`, `agentId`, `projectId`, `packId`, `artifactId`,
+`keyId`, absolute `publicKey` path, and absolute `runtimeDir`. The paired policy
+expects the canonical API. The runtime directory contains the signed
+`descriptor.json`, `pack-foam` and `replicad_single.wasm`. The Agent verifies the
+separate release key and both runtime files before handing the capsule saved
+bytes. Without this profile foam stays disabled.
+
+The action uses `pack.fabricate_foam_zip` v1 and the dedicated paired Backend
+lease routes. The Agent launches it in the Linux arm64 cgroup v2 container with
+network disabled, read-only inputs, and a private output mount. The guest
+requests current authority over standard I/O. Only the Agent sees the pairing
+token. It checks the resulting ZIP and submits it once to the Backend's private
+artifact owner. Expiry, loss of pairing, or rejected renewal removes the
+container and its scratch files.
+
+The opt-in `TestPackFoamRealCapsule` checks this route with a loopback server and
+disposable signing key when `DTX_TEST_PACK_FOAM_CAPSULE` and
+`DTX_TEST_PACK_FOAM_FIXTURES` point to an exact local capsule and prepared test
+inputs. Use `go test -tags headless -run '^TestPackFoam'`. The qualification uses
+the pinned native base image and its actual cgroup controls.

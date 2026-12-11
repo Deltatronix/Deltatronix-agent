@@ -364,6 +364,7 @@ func (a *agent) onConfig(visionModels []string) {
 	// The server config follows authenticated gateway listener installation.
 	if firstConfig {
 		a.registerPackRunner()
+		a.launchJob(a.packFoamLoop)
 	}
 	select {
 	case a.probeRequested <- struct{}{}:
