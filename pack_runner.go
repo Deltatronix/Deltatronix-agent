@@ -48,12 +48,26 @@ type packRunnerSelection struct {
 	trust        packruntime.Trust
 }
 
+const structuredPackVersion = 2
+
 func loadPackRunner(cfg Config) (*packRunnerSelection, error) {
+	return loadPackRunnerProfile(cfg, 1)
+}
+
+func loadPackRunnerProfile(cfg Config, version int) (*packRunnerSelection, error) {
+	name, verify := "pack-runner.json", packruntime.Verify
+	switch version {
+	case 1:
+	case structuredPackVersion:
+		name, verify = "pack-runner-v2.json", packruntime.VerifyStructuredRelease
+	default:
+		return nil, errors.New("unsupported Pack runner contract version")
+	}
 	dir, err := agentConfigDir()
 	if err != nil {
 		return nil, err
 	}
-	data, err := packruntime.ReadRegularFile(filepath.Join(dir, "pack-runner.json"), 64<<10)
+	data, err := packruntime.ReadRegularFile(filepath.Join(dir, name), 64<<10)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -98,7 +112,7 @@ func loadPackRunner(cfg Config) (*packRunnerSelection, error) {
 	}
 	defer binary.Close()
 	trust := packruntime.Trust{KeyID: approved.KeyID, PublicKeyPEM: string(key), ArtifactID: approved.ArtifactID, Platform: runtime.GOOS + "-" + runtime.GOARCH}
-	verified, err := packruntime.Verify(descriptor, binary, trust)
+	verified, err := verify(descriptor, binary, trust)
 	if err != nil {
 		return nil, err
 	}

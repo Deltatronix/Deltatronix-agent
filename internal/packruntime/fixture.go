@@ -20,8 +20,9 @@ import (
 	"github.com/deltatronix/dtx-agent/internal/boundedoutput"
 )
 
-// Only the reviewed portable UI #157 build is supported by this local fixture caller.
+// PortableWorkerHostCommit pins the reviewed contract 1 UI #157 worker.
 const PortableWorkerHostCommit = "29d7f3cf0a57dd825e499760b6d36adb4842d249"
+const structuredWorkerHostCommit = "6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6"
 const fixtureWall = 5 * time.Second
 const fixtureMetadataBytes = 64 << 10
 const fixtureSnapshotBytes = 16 << 20
@@ -157,7 +158,7 @@ func loadFixture(input string, caller Principal) (readScope, map[string][]byte, 
 }
 
 func validateReadTask(task readTask, scope readScope) error {
-	if task.TaskVersion != 1 || task.DomainID != "pack" || task.Resource.Kind != "PACK" || task.Resource.ID != scope.ResourceID || task.Resource.Revision != scope.Revision || len(strings.TrimSpace(task.Goal)) == 0 || len(task.Goal) > 16384 || task.ApprovedBrief == nil || len(task.ApprovedBrief) != 0 || task.Constraints.Action != "pack.evaluate_snapshot" || task.Constraints.ProjectID != scope.ProjectID || len(task.InputArtifacts) != 1 {
+	if task.TaskVersion != 1 || task.DomainID != "pack" || task.Resource.Kind != "PACK" || task.Resource.ID != scope.ResourceID || task.Resource.Revision != scope.Revision || len(strings.TrimSpace(task.Goal)) == 0 || len(task.Goal) > 16384 || task.ApprovedBrief == nil || len(task.ApprovedBrief) != 0 || task.Constraints.Action != packEvaluationAction || task.Constraints.ProjectID != scope.ProjectID || len(task.InputArtifacts) != 1 {
 		return errors.New("fixture task does not match read-only saved scope")
 	}
 	artifact := task.InputArtifacts[0]
@@ -173,7 +174,7 @@ func validateReadTask(task readTask, scope readScope) error {
 // RunFixture is an offline operator tool, not a pairing/authorization or sandbox attestation.
 // Trust must be independently selected by the local release reviewer. A reviewed Deno
 // executable supplies the baked job-only read/deny-net/env/run/write permission profile.
-func RunFixture(ctx context.Context, descriptor []byte, binary, input string, caller Principal, trust Trust) (result json.RawMessage, err error) {
+func RunFixture(ctx context.Context, descriptor []byte, binary, input string, caller Principal, trust Trust) (json.RawMessage, error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil, errors.New("fixture process supervision currently requires macOS or Linux")
 	}
@@ -186,6 +187,32 @@ func RunFixture(ctx context.Context, descriptor []byte, binary, input string, ca
 	if err != nil {
 		return nil, err
 	}
+	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, 1, "--principal="+caller.Kind+":"+caller.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateFixtureResult(data, scope); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(data)), nil
+}
+
+// ReviewedPortableWorker checks the source pin for the baked worker permission profile.
+func (d Descriptor) ReviewedPortableWorker() bool {
+	if d.Platform != runtime.GOOS+"-"+runtime.GOARCH {
+		return false
+	}
+	switch d.SchemaVersion {
+	case 1:
+		return d.WorkerHostCommit == PortableWorkerHostCommit
+	case structuredContractVersion:
+		return d.WorkerHostCommit == structuredWorkerHostCommit
+	default:
+		return false
+	}
+}
+
+func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string, trust Trust, files map[string][]byte, version int, arg string) (result []byte, err error) {
 	directory, err := os.MkdirTemp("", "dtx-pack-fixture-run-")
 	if err != nil {
 		return nil, err
@@ -218,12 +245,12 @@ func RunFixture(ctx context.Context, descriptor []byte, binary, input string, ca
 	if err != nil {
 		return nil, err
 	}
-	d, err := Verify(descriptor, copy, trust)
+	d, err := verifyRelease(descriptor, copy, trust, version)
 	err = errors.Join(err, copy.Close())
 	if err != nil {
 		return nil, err
 	}
-	if d.WorkerHostCommit != PortableWorkerHostCommit || d.Platform != runtime.GOOS+"-"+runtime.GOARCH {
+	if !d.ReviewedPortableWorker() {
 		return nil, errors.New("fixture requires reviewed portable worker for this platform")
 	}
 	if err := os.Chmod(executable, 0500); err != nil {
@@ -241,23 +268,16 @@ func RunFixture(ctx context.Context, descriptor []byte, binary, input string, ca
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := executeFixture(ctx, executable, directory, caller)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateFixtureResult(data, scope); err != nil {
-		return nil, err
-	}
-	return json.RawMessage(bytes.TrimSpace(data)), nil
+	return executeFixture(ctx, executable, directory, arg)
 }
 
-func executeFixture(ctx context.Context, executable, directory string, caller Principal) ([]byte, error) {
+func executeFixture(ctx context.Context, executable, directory, arg string) ([]byte, error) {
 	work, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	overflow := func() { cancel(boundedoutput.ErrLimit) }
 	stdout := &boundedoutput.Buffer{Max: fixtureResultBytes, Overflow: overflow}
 	stderr := &boundedoutput.Buffer{Max: 16 << 10, Overflow: overflow}
-	command := exec.CommandContext(work, executable, "--root=job", "--principal="+caller.Kind+":"+caller.ID)
+	command := exec.CommandContext(work, executable, "--root=job", arg)
 	command.Dir = directory
 	command.Env = []string{}
 	command.Stdout = stdout

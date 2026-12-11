@@ -623,10 +623,10 @@ atomic settlement. No production job dispatch or registration behavior changes.
 Historical offline fixtures without an optional artifact revision remain valid;
 when supplied, the numeric artifact revision must match their scope.
 
-### Explicit paired HTTP fixture command (prerequisite)
+### Explicit paired HTTP known-job command
 
 `dtx-agent pack-http-fixture --policy <independent-policy.json>` exercises one
-known job against the private, unattached Backend Pack HTTP controller. It
+known job against the private Backend Pack HTTP controller. It
 requires an explicit isolated `DTX_AGENT_CONFIG_DIR`, its existing paired
 `config.json`, and independently approved `pack-runner.json` signed-runtime
 selection. A literal loopback API origin remains the default. To select the
@@ -634,8 +634,8 @@ project's canonical HTTPS API, an operator must also pass
 `--approve-api https://api.deltatronix.io`, exactly matching the isolated profile.
 The existing canonical `defaultAPI` owns that hostname. Other remote hosts/ports,
 alternate paths, URL credentials/query/fragments, redirects and environment
-proxies are refused. No daemon job handler or backend policy is enabled by the
-flag. This source change does not connect to the live API.
+proxies are refused. The command requires an independently enabled Backend policy
+for the selected contract.
 
 The local policy shape is `{ "jobId": "known-job", "attempt": 1, "input": ... }`,
 where `input` contains the independently approved user/project/Pack, explicit
@@ -658,8 +658,22 @@ Claim/result requests are never automatically retried. A network error can leave
 a claimed job requiring the existing server lease-expiry/recovery owner; this
 command adds no retry/lease state machine or automatic re-enqueue.
 
-The daemon's registration and legacy Shape/chat/vision paths remain unchanged.
-The Backend controller is not mounted in production, and its service has no
-default execution policy. This fixture command is not deployed host acceptance,
-production runtime distribution, paid execution, document saving, hard process
-memory confinement or final engineering readiness.
+Contract 1 uses the existing approval and `/compute/pack-jobs/{jobId}` route.
+For contract 2, put a separate `pack-runner-v2.json` in the same isolated
+profile. Use the same approval fields and a signed V2 descriptor for Pack core
+0.1.5, Deno 2.9.8, the current host platform, and reviewed worker-host commit
+`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6`. The operator supplies the independently
+approved public key, signer ID, and exact `pack-readonly-v2-<SHA256>` artifact ID.
+The existing offline release CLI signs and verifies contract 1.
+
+```sh
+dtx-agent pack-http-fixture --contract-version 2 --policy <independent-policy.json>
+```
+
+The explicit version and verified local profile choose `/compute/pack-jobs/v2/{jobId}`.
+The V2 supervisor gives the reviewed worker the validated current fence and
+input, then checks the exact structured result before posting under the renewed
+lease deadline. V2 accepts asset-free evaluations and refuses measured
+reference rows. The paired daemon keeps using the contract 1 profile and
+advertisement. This command processes one known job with the currently approved
+lease and skips queue discovery.

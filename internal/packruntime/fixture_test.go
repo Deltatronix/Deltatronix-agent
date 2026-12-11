@@ -195,7 +195,7 @@ func TestFixtureChildHasEmptyEnvAndBoundedTermination(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DTX_PARENT_SECRET_MARKER", "must-not-reach-child")
-	data, err := executeFixture(context.Background(), executable, t.TempDir(), Principal{Kind: "user", ID: "unit-env"})
+	data, err := executeFixture(context.Background(), executable, t.TempDir(), "--principal=user:unit-env")
 	if err != nil || string(data) != "{}" {
 		t.Fatal(string(data), err)
 	}
@@ -205,7 +205,7 @@ func TestFixtureChildHasEmptyEnvAndBoundedTermination(t *testing.T) {
 			defer cancel()
 			start := time.Now()
 			directory := t.TempDir()
-			_, err := executeFixture(ctx, executable, directory, Principal{Kind: "user", ID: "unit-" + mode})
+			_, err := executeFixture(ctx, executable, directory, "--principal=user:unit-"+mode)
 			expected := boundedoutput.ErrLimit
 			if mode == "block" {
 				expected = context.DeadlineExceeded

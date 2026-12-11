@@ -81,7 +81,7 @@ func validatePackHTTPPolicy(data []byte, selection *packRunnerSelection) (packHT
 			return policy, errors.New("invalid Pack fixture identity")
 		}
 	}
-	if policy.Attempt < 1 || policy.Attempt > 9007199254740991 || policy.Input.Version < 0 || policy.Input.Version > 9007199254740991 || policy.Input.ByteSize <= 0 || policy.Input.ByteSize > 16<<20 || !packHTTPHash.MatchString(policy.Input.ContentHash) || !slices.Contains(selection.registration.ProjectIDs, policy.Input.ProjectID) || selection.verified.WorkerHostCommit != packruntime.PortableWorkerHostCommit {
+	if policy.Attempt < 1 || policy.Attempt > 9007199254740991 || policy.Input.Version < 0 || policy.Input.Version > 9007199254740991 || policy.Input.ByteSize <= 0 || policy.Input.ByteSize > 16<<20 || !packHTTPHash.MatchString(policy.Input.ContentHash) || !slices.Contains(selection.registration.ProjectIDs, policy.Input.ProjectID) || !selection.verified.ReviewedPortableWorker() {
 		return policy, errors.New("Pack fixture policy or reviewed runtime unavailable")
 	}
 	return policy, nil
@@ -92,14 +92,20 @@ func packHTTPAssignment(data []byte, policy packHTTPPolicy, cfg Config, selectio
 		return assignment, packruntime.AssignmentApproval{}, errors.New("invalid bounded Pack HTTP assignment")
 	}
 	f := assignment.Fence
-	if f.JobID != policy.JobID || f.Attempt != policy.Attempt || f.AgentID != cfg.AgentID || f.RuntimeID != selection.trust.ArtifactID || !packHTTPLease.MatchString(f.LeaseID) || f.ExpiresAt <= time.Now().UnixMilli() || f.ExpiresAt > time.Now().Add(time.Minute).UnixMilli() {
+	now := time.Now()
+	if f.JobID != policy.JobID || f.Attempt != policy.Attempt || f.AgentID != cfg.AgentID || f.RuntimeID != selection.trust.ArtifactID || !packHTTPLease.MatchString(f.LeaseID) || f.ExpiresAt <= now.UnixMilli() || f.ExpiresAt > now.Add(time.Minute).UnixMilli() {
 		return assignment, packruntime.AssignmentApproval{}, errors.New("Pack HTTP assignment differs from approved current fixture")
 	}
 	if previous != nil && (f.JobID != previous.JobID || f.Attempt != previous.Attempt || f.LeaseID != previous.LeaseID || f.AgentID != previous.AgentID || f.RuntimeID != previous.RuntimeID || f.ExpiresAt < previous.ExpiresAt) {
 		return assignment, packruntime.AssignmentApproval{}, errors.New("Pack renewal changed identity or shortened expiry")
 	}
 	approval := packruntime.AssignmentApproval{Fence: f, Input: policy.Input}
-	validated, err := packruntime.ValidateAssignmentMetadata(data, packruntime.Principal{Kind: "user", ID: policy.Input.UserID}, approval, selection.trust)
+	caller := packruntime.Principal{Kind: "user", ID: policy.Input.UserID}
+	if selection.verified.SchemaVersion == structuredPackVersion {
+		validated, err := packruntime.ValidateStructuredAssignmentMetadata(data, caller, approval, selection.trust, now)
+		return validated, approval, err
+	}
+	validated, err := packruntime.ValidateAssignmentMetadata(data, caller, approval, selection.trust)
 	return validated, approval, err
 }
 
@@ -174,6 +180,7 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err 
 	flags.SetOutput(io.Discard)
 	policyPath := flags.String("policy", "", "independently approved local known-job/input policy JSON")
 	approvedAPI := flags.String("approve-api", "", "explicit canonical HTTPS API approval; must match isolated profile")
+	version := flags.Int("contract-version", 1, "Pack assignment contract (1 or explicitly approved 2)")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *policyPath == "" {
 		return errors.New("use pack-http-fixture --policy <independent-local-policy.json>")
 	}
@@ -185,7 +192,7 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err 
 	if err != nil {
 		return err
 	}
-	selection, err := loadPackRunner(cfg)
+	selection, err := loadPackRunnerProfile(cfg, *version)
 	if err != nil || selection == nil {
 		return errors.New("independently approved signed Pack runtime unavailable")
 	}
@@ -203,7 +210,12 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err 
 		return errors.New("Pack HTTP fixture refuses redirects")
 	}}
 	defer client.CloseIdleConnections()
-	control := pairedPackHTTP{client: client, endpoint: base + "/compute/pack-jobs/" + policy.JobID, token: cfg.AgentToken, input: policy.Input}
+	path := "/compute/pack-jobs/"
+	structured := selection.verified.SchemaVersion == structuredPackVersion
+	if structured {
+		path += "v2/"
+	}
+	control := pairedPackHTTP{client: client, endpoint: base + path + policy.JobID, token: cfg.AgentToken, input: policy.Input}
 	claimed, err := control.request(ctx, http.MethodPost, "/claim", "", nil, 200, packHTTPMetadataBytes)
 	if err != nil {
 		return err
@@ -224,21 +236,30 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err 
 	if err != nil {
 		return err
 	}
-	directory, err := os.MkdirTemp("", "dtx-pack-http-fixture-")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if cleanup := os.RemoveAll(directory); cleanup != nil {
-			err = errors.Join(err, cleanup)
+	caller := packruntime.Principal{Kind: "user", ID: policy.Input.UserID}
+	var result json.RawMessage
+	if structured {
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadline(ctx, time.UnixMilli(current.Fence.ExpiresAt))
+		defer stop()
+		result, err = packruntime.RunStructuredAssignment(ctx, selection.descriptor, selection.binary, renewed, snapshot, caller, approval, selection.trust)
+	} else {
+		directory, createErr := os.MkdirTemp("", "dtx-pack-http-fixture-")
+		if createErr != nil {
+			return createErr
 		}
-	}()
-	for name, bytes := range map[string][]byte{"assignment.json": renewed, "snapshot.json": snapshot} {
-		if err := os.WriteFile(filepath.Join(directory, name), bytes, 0400); err != nil {
-			return err
+		defer func() {
+			if cleanup := os.RemoveAll(directory); cleanup != nil {
+				err = errors.Join(err, cleanup)
+			}
+		}()
+		for name, data := range map[string][]byte{"assignment.json": renewed, "snapshot.json": snapshot} {
+			if err := os.WriteFile(filepath.Join(directory, name), data, 0400); err != nil {
+				return err
+			}
 		}
+		result, err = packruntime.RunAssignment(ctx, selection.descriptor, selection.binary, directory, caller, approval, selection.trust)
 	}
-	result, err := packruntime.RunAssignment(ctx, selection.descriptor, selection.binary, directory, packruntime.Principal{Kind: "user", ID: policy.Input.UserID}, approval, selection.trust)
 	if err != nil {
 		return err
 	}

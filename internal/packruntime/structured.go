@@ -1,0 +1,229 @@
+package packruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"regexp"
+	"runtime"
+	"time"
+)
+
+const structuredContractVersion = 2
+const maxStructuredRows = 64
+
+var structuredIssueCode = regexp.MustCompile(`^[A-Z][A-Z_0-9]{0,63}$`)
+
+type structuredIssue struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"`
+}
+
+// RunStructuredAssignment executes one signed portable worker against admitted, asset-free bytes.
+func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary string, assignment, snapshot []byte, caller Principal, approved AssignmentApproval, trust Trust) (json.RawMessage, error) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return nil, errors.New("fixture process supervision currently requires macOS or Linux")
+	}
+	ctx, stop := context.WithTimeout(ctx, fixtureWall)
+	defer stop()
+	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(approved.Fence.ExpiresAt))
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateStructuredAssignmentMetadata(assignment, caller, approved, trust, time.Now()); err != nil {
+		return nil, err
+	}
+	if err := ValidateSnapshotBytes(snapshot, approved.Input); err != nil {
+		return nil, err
+	}
+	authority, err := json.Marshal(struct {
+		ContractVersion int    `json:"contractVersion"`
+		Action          string `json:"action"`
+		AssignmentApproval
+	}{structuredContractVersion, packEvaluationAction, approved})
+	if err != nil {
+		return nil, err
+	}
+	files := map[string][]byte{"assignment.json": assignment, "snapshot.json": snapshot}
+	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, structuredContractVersion, "--authority="+string(authority))
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateStructuredEvaluationResult(data, caller, approved, trust, time.Now()); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(data)), nil
+}
+
+// These fields mirror the asset-free subset of Pack's structured evaluation.
+type structuredEvaluation struct {
+	ContractVersion    int  `json:"contractVersion"`
+	TerminalFoldSolved bool `json:"terminalFoldSolved"`
+	Cavity             *struct {
+		SizeMM           []float64 `json:"sizeMm"`
+		CalibratedForFit bool      `json:"calibratedForFit"`
+	} `json:"cavity"`
+	OperationIssues []structuredIssue `json:"operationIssues"`
+	CavityIssues    []structuredIssue `json:"cavityIssues"`
+	References      []struct {
+		OperationIndex int64  `json:"operationIndex"`
+		Type           string `json:"type"`
+		State          string `json:"state"`
+	} `json:"references"`
+	Omitted struct {
+		OperationIssues int64 `json:"operationIssues"`
+		CavityIssues    int64 `json:"cavityIssues"`
+		References      int64 `json:"references"`
+	} `json:"omitted"`
+}
+
+// ValidateStructuredAssignmentMetadata checks the offline contract 2 wire before
+// reading a snapshot. The caller supplies its current pins and release selection.
+func ValidateStructuredAssignmentMetadata(data []byte, caller Principal, approved AssignmentApproval, trust Trust, now time.Time) (EvaluationAssignment, error) {
+	if err := validateStructuredExpiry(approved.Fence, now); err != nil {
+		return EvaluationAssignment{}, err
+	}
+	return validateAssignmentMetadata(data, caller, approved, trust, structuredContractVersion)
+}
+
+// ValidateStructuredEvaluationResult decodes a bounded offline receipt. Approval
+// must be current and independently supplied by the lease owner. This check
+// cannot consume a lease or make a repeated submission idempotent.
+func ValidateStructuredEvaluationResult(data []byte, caller Principal, approved AssignmentApproval, trust Trust, now time.Time) (EvaluationResult, error) {
+	if err := validateStructuredExpiry(approved.Fence, now); err != nil {
+		return EvaluationResult{}, err
+	}
+	if err := validateApprovedAssignment(caller, approved, trust, structuredContractVersion); err != nil {
+		return EvaluationResult{}, err
+	}
+	var result EvaluationResult
+	if len(data) > fixtureResultBytes || decodePackJSON(data, &result, structuredContractVersion) != nil {
+		return EvaluationResult{}, errors.New("invalid bounded structured Pack result")
+	}
+	if result.ContractVersion != structuredContractVersion || result.Action != packEvaluationAction || result.Fence != approved.Fence || result.Input != approved.Input {
+		return EvaluationResult{}, errors.New("structured result differs from independently approved current pins")
+	}
+	if err := validateStructuredDetails(result.Result); err != nil {
+		return EvaluationResult{}, err
+	}
+	return result, nil
+}
+
+func validateStructuredExpiry(fence EvaluationFence, now time.Time) error {
+	if now.IsZero() || now.UnixMilli() >= fence.ExpiresAt {
+		return errors.New("structured Pack evaluation lease is no longer current")
+	}
+	return nil
+}
+
+func validateStructuredDetails(data json.RawMessage) error {
+	var details structuredEvaluation
+	invalid := errors.New("invalid asset-free structured Pack evaluation")
+	if decodePackJSON(data, &details, structuredContractVersion) != nil || details.ContractVersion != structuredContractVersion {
+		return invalid
+	}
+	for _, list := range [][]structuredIssue{details.OperationIssues, details.CavityIssues} {
+		if list == nil || len(list) > maxStructuredRows {
+			return invalid
+		}
+		for _, issue := range list {
+			if !structuredIssueCode.MatchString(issue.Code) || (issue.Severity != "error" && issue.Severity != "warning" && issue.Severity != "info") {
+				return invalid
+			}
+		}
+	}
+	omitted := details.Omitted
+	for _, count := range []int64{omitted.OperationIssues, omitted.CavityIssues, omitted.References} {
+		if count < 0 || count > maxSafeInteger {
+			return invalid
+		}
+	}
+	if details.References == nil || len(details.References) > maxStructuredRows {
+		return invalid
+	}
+	for _, row := range details.References {
+		if row.State != "unavailable" || row.OperationIndex < 0 || row.OperationIndex > maxSafeInteger || (row.Type != "REFERENCE_ASSEMBLY" && row.Type != "REFERENCE_PCB") {
+			return invalid
+		}
+	}
+	if cavity := details.Cavity; cavity != nil {
+		hasCavityIssue := len(details.CavityIssues) > 0 || omitted.CavityIssues > 0
+		if !details.TerminalFoldSolved || cavity.CalibratedForFit == hasCavityIssue || len(cavity.SizeMM) != 3 {
+			return invalid
+		}
+		for _, mm := range cavity.SizeMM {
+			if mm <= 0 {
+				return invalid
+			}
+		}
+		for _, issue := range details.CavityIssues {
+			if issue.Code != "CAVITY_DIMENSIONS_MISMATCH" {
+				return invalid
+			}
+		}
+	}
+	return nil
+}
+
+func decodePackJSON(data []byte, out any, version int) error {
+	if err := strictJSON(data, out); err != nil || version != structuredContractVersion {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := rejectDuplicatePackFields(decoder); err != nil {
+		return err
+	}
+	// Go accepts case-folded names and null scalar values. The typed round trip
+	// also detects missing fields, including legitimate zero values and null cavity.
+	normalized, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	var supplied, expected any
+	if json.Unmarshal(data, &supplied) != nil || json.Unmarshal(normalized, &expected) != nil || !reflect.DeepEqual(supplied, expected) {
+		return errors.New("structured Pack JSON fields must match exactly")
+	}
+	return nil
+}
+
+func rejectDuplicatePackFields(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name := key.(string)
+			if seen[name] {
+				return errors.New("duplicate structured Pack JSON field")
+			}
+			seen[name] = true
+			if err := rejectDuplicatePackFields(decoder); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for decoder.More() {
+			if err := rejectDuplicatePackFields(decoder); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = decoder.Token()
+	return err
+}

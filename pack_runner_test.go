@@ -131,6 +131,34 @@ func TestPackRegistrationAcknowledgementIsExactAndRefusalClears(t *testing.T) {
 		t.Fatal("legacy frame intercepted")
 	}
 }
+
+func TestPackRegistrationRefusesStructuredReleaseBeforeSignature(t *testing.T) {
+	cfg, approval := approvedPackRunner(t)
+	data, err := os.ReadFile(approval.Descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d packruntime.Descriptor
+	if err := json.Unmarshal(data, &d); err != nil {
+		t.Fatal(err)
+	}
+	d.SchemaVersion, d.PackCoreVersion = 2, "0.1.5"
+	d.ArtifactID = "pack-readonly-v2-" + strings.Repeat("a", 64)
+	d.Signature = packruntime.Signature{}
+	data, err = json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(approval.Descriptor, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	approval.ArtifactID = d.ArtifactID
+	writePackApproval(t, approval)
+	if selection, err := loadPackRunner(cfg); selection != nil || err == nil || !strings.Contains(err.Error(), "unsupported Pack release descriptor") {
+		t.Fatalf("paired selector did not reject contract 2 before signature check: %+v %v", selection, err)
+	}
+}
+
 func TestPackRegistrationUsesActualPairedSocketAndReverifiesOnReconnect(t *testing.T) {
 	cfg, approval := approvedPackRunner(t)
 	var logs bytes.Buffer
