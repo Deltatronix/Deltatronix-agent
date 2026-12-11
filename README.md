@@ -711,3 +711,29 @@ through execution and submission. A disconnected session cancels its worker.
 On reconnect the Companion re-verifies the configured release and checks for
 unclaimed work. An expired claimed attempt is reconciled by Backend.
 Restart the Companion after changing or removing the local approval.
+
+## Paired Pack foam fabrication
+
+The paired Agent reads `pack-foam-runner.json` from its existing config directory
+after the authenticated gateway config arrives. An installer supplies independent
+approval for exactly one `apiUrl`, `agentId`, `projectId`, `packId`, `artifactId`,
+`keyId`, absolute `publicKey` path, and absolute `runtimeDir`. The normal paired
+profile accepts the canonical API. An explicit `DTX_AGENT_CONFIG_DIR` also
+accepts a numeric loopback URL for disposable testing. The runtime directory contains the signed
+`descriptor.json`, `pack-foam` and `replicad_single.wasm`. The Agent verifies the
+separate release key and both runtime files before handing the capsule saved
+bytes. Without this profile foam stays disabled.
+
+The action uses `pack.fabricate_foam_zip` v1 and the dedicated paired Backend
+lease routes. The Agent launches it in the Linux arm64 cgroup v2 container with
+network disabled, read-only inputs, and a private output mount. The guest
+requests current authority over standard I/O. Only the Agent sees the pairing
+token. It checks the resulting ZIP and submits it once to the Backend's private
+artifact owner. Expiry, loss of pairing, or rejected renewal removes the
+container and its scratch files.
+
+The opt-in `TestPackFoamRealCapsule` checks this route with a loopback server and
+disposable signing key when `DTX_TEST_PACK_FOAM_CAPSULE` and
+`DTX_TEST_PACK_FOAM_FIXTURES` point to an exact local capsule and prepared test
+inputs. Use `go test -tags headless -run '^TestPackFoam'`. The qualification uses
+the pinned native base image and its actual cgroup controls.

@@ -365,6 +365,7 @@ func (a *agent) onConfig(visionModels []string) {
 	if firstConfig {
 		a.registerPackRunner()
 		a.launchJob(a.runAutomaticPack)
+		a.launchJob(a.packFoamLoop)
 	}
 	select {
 	case a.probeRequested <- struct{}{}:
