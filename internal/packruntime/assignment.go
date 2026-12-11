@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 )
 
-// PRIVATE v1 wire shared with Backend #1069. These fields carry identity, not
+// PRIVATE evaluation wire shared with Backend. These fields carry identity, not
 // authority: the caller must supply independently approved current assignment
 // pins, never derive approval from the queued assignment or registration.
 type EvaluationFence struct {
@@ -25,14 +26,26 @@ type EvaluationFence struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 type EvaluationInput struct {
-	UserID      string `json:"userId"`
-	ProjectID   string `json:"projectId"`
-	PackID      string `json:"packId"`
-	Version     int64  `json:"version"`
-	SnapshotID  string `json:"snapshotId"`
-	ContentHash string `json:"contentHash"`
-	ByteSize    int64  `json:"byteSize"`
+	UserID      string         `json:"userId"`
+	ProjectID   string         `json:"projectId"`
+	PackID      string         `json:"packId"`
+	Version     int64          `json:"version"`
+	SnapshotID  string         `json:"snapshotId"`
+	ContentHash string         `json:"contentHash"`
+	ByteSize    int64          `json:"byteSize"`
+	References  []ReferencePin `json:"references,omitempty"`
+	Dieline     *DielinePin    `json:"dieline,omitempty"`
 }
+
+func (i EvaluationInput) Equal(other EvaluationInput) bool {
+	if i.Dieline != other.Dieline && (i.Dieline == nil || other.Dieline == nil || *i.Dieline != *other.Dieline) {
+		return false
+	}
+	return i.UserID == other.UserID && i.ProjectID == other.ProjectID && i.PackID == other.PackID &&
+		i.Version == other.Version && i.SnapshotID == other.SnapshotID && i.ContentHash == other.ContentHash &&
+		i.ByteSize == other.ByteSize && (i.References == nil) == (other.References == nil) && slices.Equal(i.References, other.References)
+}
+
 type AssignmentApproval struct {
 	Fence EvaluationFence `json:"fence"`
 	Input EvaluationInput `json:"input"`
@@ -44,7 +57,7 @@ type EvaluationAssignment struct {
 	Input           EvaluationInput `json:"input"`
 	Task            json.RawMessage `json:"task"`
 }
-type evaluationResult struct {
+type EvaluationResult struct {
 	ContractVersion int             `json:"contractVersion"`
 	Action          string          `json:"action"`
 	Fence           EvaluationFence `json:"fence"`
@@ -53,40 +66,59 @@ type evaluationResult struct {
 }
 
 var wireID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-var runtimeID = regexp.MustCompile(`^pack-readonly-v1-[a-f0-9]{64}$`)
 
 const maxSafeInteger int64 = 9007199254740991
 
 // ValidateAssignmentMetadata binds metadata before any snapshot read. It checks
 // supplied current pins; it does not establish their authority or inspect bytes.
 func ValidateAssignmentMetadata(data []byte, caller Principal, approved AssignmentApproval, trust Trust) (EvaluationAssignment, error) {
+	return validateAssignmentMetadata(data, caller, approved, trust, 1)
+}
+
+func validateApprovedAssignment(caller Principal, approved AssignmentApproval, trust Trust, version int) error {
+	f, i := approved.Fence, approved.Input
+	for _, id := range []string{f.JobID, f.LeaseID, f.AgentID, i.UserID, i.ProjectID, i.PackID, i.SnapshotID} {
+		if !wireID.MatchString(id) {
+			return errors.New("invalid approved assignment identity")
+		}
+	}
+	if caller.Kind != "user" || caller.ID != i.UserID || f.Attempt < 1 || f.Attempt > maxSafeInteger || f.ExpiresAt <= 0 || f.ExpiresAt > maxSafeInteger || i.Version < 0 || i.Version > maxSafeInteger || i.ByteSize <= 0 || i.ByteSize > fixtureSnapshotBytes || !sha.MatchString(i.ContentHash) || f.RuntimeID != trust.ArtifactID || !validRuntimeID(f.RuntimeID, version) {
+		return errors.New("invalid approved assignment scope/runtime")
+	}
+	if version != structuredContractVersion && (i.References != nil || i.Dieline != nil) {
+		return errors.New("Pack contract 1 refuses sidecar manifests")
+	}
+	return i.ValidateSidecars()
+}
+
+func validateAssignmentMetadata(data []byte, caller Principal, approved AssignmentApproval, trust Trust, version int) (EvaluationAssignment, error) {
 	var assignment EvaluationAssignment
-	if len(data) > fixtureMetadataBytes || strictJSON(data, &assignment) != nil {
+	if len(data) > fixtureMetadataBytes || decodePackJSON(data, &assignment, version) != nil {
 		return assignment, errors.New("invalid bounded Pack assignment")
 	}
 	// Saved version zero is valid; absent/null must not silently become zero.
 	var shape struct {
 		Input struct {
-			Version *int64 `json:"version"`
+			Version    *int64          `json:"version"`
+			References json.RawMessage `json:"references"`
+			Dieline    json.RawMessage `json:"dieline"`
 		} `json:"input"`
 	}
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
 		return assignment, errors.New("assignment requires explicit saved version")
 	}
+	if version != structuredContractVersion && (shape.Input.References != nil || shape.Input.Dieline != nil) {
+		return assignment, errors.New("Pack contract 1 refuses sidecar manifests")
+	}
+	if err := validateApprovedAssignment(caller, approved, trust, version); err != nil {
+		return assignment, err
+	}
 	f, i := approved.Fence, approved.Input
-	for _, id := range []string{f.JobID, f.LeaseID, f.AgentID, i.UserID, i.ProjectID, i.PackID, i.SnapshotID} {
-		if !wireID.MatchString(id) {
-			return assignment, errors.New("invalid approved assignment identity")
-		}
-	}
-	if caller.Kind != "user" || caller.ID != i.UserID || f.Attempt < 1 || f.Attempt > maxSafeInteger || f.ExpiresAt <= 0 || f.ExpiresAt > maxSafeInteger || i.Version < 0 || i.Version > maxSafeInteger || i.ByteSize <= 0 || i.ByteSize > fixtureSnapshotBytes || !sha.MatchString(i.ContentHash) || f.RuntimeID != trust.ArtifactID || !runtimeID.MatchString(f.RuntimeID) {
-		return assignment, errors.New("invalid approved assignment scope/runtime")
-	}
-	if assignment.ContractVersion != 1 || assignment.Action != "pack.evaluate_snapshot" || assignment.Fence != f || assignment.Input != i {
+	if assignment.ContractVersion != version || assignment.Action != packEvaluationAction || assignment.Fence != f || !assignment.Input.Equal(i) {
 		return assignment, errors.New("assignment differs from independently approved current pins")
 	}
 	var task readTask
-	if strictJSON(assignment.Task, &task) != nil || task.Goal != "Evaluate this saved Pack snapshot without saving." || len(task.InputArtifacts) != 1 || task.InputArtifacts[0].Revision == nil || *task.InputArtifacts[0].Revision != i.Version {
+	if decodePackJSON(assignment.Task, &task, version) != nil || task.Goal != "Evaluate this saved Pack snapshot without saving." || len(task.InputArtifacts) != 1 || task.InputArtifacts[0].Revision == nil || *task.InputArtifacts[0].Revision != i.Version {
 		return assignment, errors.New("assignment task version or goal differs")
 	}
 	scope := assignmentScope(i)
@@ -98,11 +130,18 @@ func ValidateAssignmentMetadata(data []byte, caller Principal, approved Assignme
 
 // ValidateSnapshotBytes proves exact raw bytes independently of transport headers.
 func ValidateSnapshotBytes(snapshot []byte, input EvaluationInput) error {
-	sum := sha256.Sum256(snapshot)
-	if int64(len(snapshot)) != input.ByteSize || hex.EncodeToString(sum[:]) != input.ContentHash {
+	if !matchesPinnedBytes(snapshot, input.ByteSize, input.ContentHash) {
 		return errors.New("assignment snapshot bytes differ")
 	}
 	return nil
+}
+
+func matchesPinnedBytes(data []byte, size int64, hash string) bool {
+	if int64(len(data)) != size {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]) == hash
 }
 
 func assignmentScope(i EvaluationInput) readScope {
@@ -166,7 +205,7 @@ func RunAssignment(ctx context.Context, descriptor []byte, binary, input string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(evaluationResult{1, assignment.Action, assignment.Fence, assignment.Input, result})
+	encoded, err := json.Marshal(EvaluationResult{1, assignment.Action, assignment.Fence, assignment.Input, result})
 	if err != nil {
 		return nil, err
 	}

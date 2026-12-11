@@ -12,12 +12,15 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/deltatronix/dtx-agent/internal/runtimeartifact"
 )
 
 const MaxExecutableBytes int64 = 128 << 20
 const MaxDescriptorBytes = 64 << 10
+const packEvaluationAction = "pack.evaluate_snapshot"
 
 var sha = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var commit = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -75,6 +78,15 @@ func unsigned(d Descriptor) (map[string]any, error) {
 	delete(m, "signature")
 	return m, nil
 }
+func artifactIDPrefix(version int) string {
+	return "pack-readonly-v" + strconv.Itoa(version) + "-"
+}
+
+func validRuntimeID(id string, version int) bool {
+	digest, ok := strings.CutPrefix(id, artifactIDPrefix(version))
+	return ok && sha.MatchString(digest)
+}
+
 func artifactID(d Descriptor) (string, error) {
 	m, err := unsigned(d)
 	if err != nil {
@@ -86,10 +98,14 @@ func artifactID(d Descriptor) (string, error) {
 		return "", err
 	}
 	h := sha256.Sum256(b)
-	return "pack-readonly-v1-" + hex.EncodeToString(h[:]), nil
+	return artifactIDPrefix(d.SchemaVersion) + hex.EncodeToString(h[:]), nil
 }
-func validate(d Descriptor) error {
-	if d.SchemaVersion != 1 || d.Domain != "pack" || d.Action != "pack.evaluate_snapshot" || d.DenoVersion != "2.9.8" || d.PackCoreVersion != "0.1.0" || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
+func validate(d Descriptor, version int) error {
+	supportedCore := d.PackCoreVersion == "0.1.0"
+	if version == structuredContractVersion {
+		supportedCore = d.PackCoreVersion == "0.1.5" || d.SupportsStructuredReferences()
+	}
+	if d.SchemaVersion != version || d.Domain != "pack" || d.Action != packEvaluationAction || d.DenoVersion != "2.9.8" || !supportedCore || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
 		return errors.New("unsupported Pack release descriptor")
 	}
 	switch d.Platform {
@@ -114,12 +130,12 @@ func Build(binary io.Reader, platform, workerHostCommit, keyID string, key ed255
 	if err != nil {
 		return Descriptor{}, err
 	}
-	d := Descriptor{SchemaVersion: 1, Domain: "pack", Action: "pack.evaluate_snapshot", Platform: platform, DenoVersion: "2.9.8", PackCoreVersion: "0.1.0", WorkerHostCommit: workerHostCommit, Executable: file}
+	d := Descriptor{SchemaVersion: 1, Domain: "pack", Action: packEvaluationAction, Platform: platform, DenoVersion: "2.9.8", PackCoreVersion: "0.1.0", WorkerHostCommit: workerHostCommit, Executable: file}
 	d.ArtifactID, err = artifactID(d)
 	if err != nil {
 		return Descriptor{}, err
 	}
-	if err := validate(d); err != nil {
+	if err := validate(d, 1); err != nil {
 		return Descriptor{}, err
 	}
 	m, err := unsigned(d)
@@ -137,19 +153,23 @@ func Build(binary io.Reader, platform, workerHostCommit, keyID string, key ed255
 // Verify checks release-owner pins before a bounded streaming digest. It never executes,
 // installs or downloads the executable, nor accepts task-supplied trust material.
 func Verify(data []byte, binary io.Reader, trust Trust) (Descriptor, error) {
+	return verifyRelease(data, binary, trust, 1)
+}
+
+// VerifyStructuredRelease checks an operator-selected contract 2 candidate offline.
+func VerifyStructuredRelease(data []byte, binary io.Reader, trust Trust) (Descriptor, error) {
+	return verifyRelease(data, binary, trust, structuredContractVersion)
+}
+
+func verifyRelease(data []byte, binary io.Reader, trust Trust, version int) (Descriptor, error) {
 	if len(data) == 0 || len(data) > MaxDescriptorBytes || !keyName.MatchString(trust.KeyID) || trust.ArtifactID == "" || trust.Platform == "" {
 		return Descriptor{}, errors.New("Pack release trust and bounded descriptor required")
 	}
 	var d Descriptor
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&d); err != nil {
+	if err := decodePackJSON(data, &d, version); err != nil {
 		return Descriptor{}, err
 	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return Descriptor{}, errors.New("trailing Pack descriptor data")
-	}
-	if err := validate(d); err != nil {
+	if err := validate(d, version); err != nil {
 		return Descriptor{}, err
 	}
 	if d.ArtifactID != trust.ArtifactID || d.Platform != trust.Platform {

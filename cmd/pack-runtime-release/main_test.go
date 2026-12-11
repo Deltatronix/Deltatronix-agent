@@ -227,7 +227,7 @@ func TestActualCompiledPackAssignment(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.ContractVersion != 1 || result.Fence != approval.Fence || result.Input != approval.Input || result.Result.Status != "waiting_for_input" || result.Result.Revision != "7" || len(result.Result.Checkpoints) != 1 || len(result.Result.Checkpoints[0].Receipts) != 1 || result.Result.Checkpoints[0].Receipts[0].Status != "readOnly" {
+	if result.ContractVersion != 1 || result.Fence != approval.Fence || !result.Input.Equal(approval.Input) || result.Result.Status != "waiting_for_input" || result.Result.Revision != "7" || len(result.Result.Checkpoints) != 1 || len(result.Result.Checkpoints[0].Receipts) != 1 || result.Result.Checkpoints[0].Receipts[0].Status != "readOnly" {
 		t.Fatal("assignment result lost exact fence/input/read-only receipt")
 	}
 	for name, change := range map[string]func(){"lease": func() { changed := approval.Fence; changed.LeaseID = "stale"; assignment["fence"] = changed }, "attempt": func() { changed := approval.Fence; changed.Attempt++; assignment["fence"] = changed }, "runtime": func() {

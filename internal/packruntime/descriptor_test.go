@@ -116,6 +116,72 @@ func TestStrictDescriptorHasNoTransferOrExecutionControls(t *testing.T) {
 		}
 	}
 }
+
+func TestStructuredReleaseRequiresIndependentV2SelectionAndSignature(t *testing.T) {
+	v1, trust, _, _ := fixture(t)
+	const v1ID = "pack-readonly-v1-8281a7dda1d3d3e823023ba38d47d6bb3656bf0bfcb17d94895b02e4ac830a48"
+	const v2ID = "pack-readonly-v2-63337536a322f377b6045a0aea37f5a15505e6c7456a0c5da5d684d0dbc0dec3"
+	if v1.ArtifactID != v1ID {
+		t.Fatal("V1 canonical release identity changed")
+	}
+	d := v1
+	d.SchemaVersion, d.PackCoreVersion = 2, "0.1.5"
+	var err error
+	d.ArtifactID, err = artifactID(d)
+	if err != nil || d.ArtifactID != v2ID {
+		t.Fatal("structured release identity failed to bind the new tuple", err)
+	}
+	if err := validate(d, 2); err != nil {
+		t.Fatal("structured candidate metadata refused", err)
+	}
+	if _, err := VerifyStructuredRelease(encoded(t, v1), unreadable{t}, trust); err == nil || !strings.Contains(err.Error(), "unsupported Pack release descriptor") {
+		t.Fatal("V2 verifier did not reject V1 schema", err)
+	}
+	trust.ArtifactID = d.ArtifactID
+	if _, err := Verify(encoded(t, d), unreadable{t}, trust); err == nil || !strings.Contains(err.Error(), "unsupported Pack release descriptor") {
+		t.Fatal("V1 verifier did not reject V2 schema", err)
+	}
+	if _, err := VerifyStructuredRelease(encoded(t, d), unreadable{t}, trust); err == nil || !strings.Contains(err.Error(), "invalid native runtime signature") {
+		t.Fatal("V1 signature did not fail when transplanted into V2", err)
+	}
+	d.Signature = Signature{}
+	if _, err := VerifyStructuredRelease(encoded(t, d), unreadable{t}, trust); err == nil {
+		t.Fatal("unsigned structured release accepted")
+	}
+	for name, change := range map[string]func(*Trust){
+		"wrong artifact": func(p *Trust) { p.ArtifactID = v1.ArtifactID },
+		"trimmed ID":     func(p *Trust) { p.ArtifactID += " " },
+		"wrong platform": func(p *Trust) { p.Platform = "linux-arm64" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := trust
+			change(&changed)
+			if _, err := VerifyStructuredRelease(encoded(t, d), unreadable{t}, changed); err == nil || !strings.Contains(err.Error(), "reviewed selection") {
+				t.Fatal("unreviewed structured selection accepted", err)
+			}
+		})
+	}
+	for name, replace := range map[string][2]string{
+		"wrong core":    {`"packCoreVersion":"0.1.5"`, `"packCoreVersion":"0.1.0"`},
+		"tampered Deno": {`"denoVersion":"2.9.8"`, `"denoVersion":"2.9.9"`},
+		"tampered hash": {d.Executable.SHA256, strings.Repeat("b", 64)},
+		"foreign key":   {`"schemaVersion":2`, `"schemaVersion":2,"publicKey":"wire-value"`},
+		"case alias":    {`"artifactId":`, `"artifactID":`},
+		"repeated pin":  {`"schemaVersion":2`, `"schemaVersion":1,"schemaVersion":2`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := string(encoded(t, d))
+			changed := strings.Replace(data, replace[0], replace[1], 1)
+			if changed == data {
+				t.Fatal("mutation did not change descriptor")
+			}
+			if _, err := VerifyStructuredRelease([]byte(changed), unreadable{t}, trust); err == nil || strings.Contains(err.Error(), "native release key") {
+				t.Fatal("tampered descriptor reached signature check", err)
+			}
+		})
+	}
+}
+
 func TestBuildBoundsAndRejectsUnsupportedSource(t *testing.T) {
 	_, _, _, key := fixture(t)
 	for _, input := range []struct {

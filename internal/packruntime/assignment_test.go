@@ -17,7 +17,7 @@ func assignmentFixture(t *testing.T) ([]byte, []byte, Principal, AssignmentAppro
 	t.Helper()
 	snapshot := []byte(`{"schemaVersion":1}`)
 	sum := sha256.Sum256(snapshot)
-	approval := AssignmentApproval{EvaluationFence{"job-a", 1, "lease-a", "agent-a", "pack-readonly-v1-" + strings.Repeat("a", 64), time.Now().Add(time.Minute).UnixMilli()}, EvaluationInput{"caller-a", "project-a", "pack-a", 7, "snapshot-a", hex.EncodeToString(sum[:]), int64(len(snapshot))}}
+	approval := AssignmentApproval{EvaluationFence{"job-a", 1, "lease-a", "agent-a", "pack-readonly-v1-" + strings.Repeat("a", 64), time.Now().Add(time.Minute).UnixMilli()}, EvaluationInput{UserID: "caller-a", ProjectID: "project-a", PackID: "pack-a", Version: 7, SnapshotID: "snapshot-a", ContentHash: hex.EncodeToString(sum[:]), ByteSize: int64(len(snapshot))}}
 	task := map[string]any{"taskVersion": 1, "domainId": "pack", "resource": map[string]any{"kind": "PACK", "id": "pack-a", "revision": "7"}, "goal": "Evaluate this saved Pack snapshot without saving.", "approvedBrief": []any{}, "constraints": map[string]any{"action": "pack.evaluate_snapshot", "projectId": "project-a"}, "inputArtifacts": []any{map[string]any{"kind": "pack_snapshot", "id": "snapshot-a", "revision": 7, "contentHash": approval.Input.ContentHash}}}
 	taskJSON, err := json.Marshal(task)
 	if err != nil {

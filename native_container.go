@@ -38,7 +38,11 @@ func probeNativeContainer(ctx context.Context) error {
 }
 
 func nativeContainerArgs(name, runtimeDir, inputDir, outputDir string) []string {
-	return []string{"create", "--name", name, "--label", "io.deltatronix.shape-native=true", "--label", "io.deltatronix.shape-owner=" + nativeContainerOwner(name), "--platform", "linux/arm64", "--network", "none", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1073741824", "--memory-swap", "1073741824", "--cpus", "1", "--pids-limit", "64", "--ulimit", "core=0:0", "--ulimit", "fsize=8388608:8388608", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16777216", "--mount", "type=bind,src=" + runtimeDir + ",dst=/runtime,readonly", "--mount", "type=bind,src=" + inputDir + ",dst=/input,readonly", "--mount", "type=bind,src=" + outputDir + ",dst=/output", "--log-driver", "none", "--interactive", "--entrypoint", "/runtime/shape-native", nativeImage, "/input/job.json"}
+	return append(nativeContainerBaseArgs(name, runtimeDir, inputDir, outputDir, "shape"), "--entrypoint", "/runtime/shape-native", nativeImage, "/input/job.json")
+}
+
+func nativeContainerBaseArgs(name, runtimeDir, inputDir, outputDir, kind string) []string {
+	return []string{"create", "--name", name, "--label", "io.deltatronix." + kind + "-native=true", "--label", "io.deltatronix." + kind + "-owner=" + nativeContainerOwner(name), "--platform", "linux/arm64", "--network", "none", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1073741824", "--memory-swap", "1073741824", "--cpus", "1", "--pids-limit", "64", "--ulimit", "core=0:0", "--ulimit", "fsize=8388608:8388608", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16777216", "--mount", "type=bind,src=" + runtimeDir + ",dst=/runtime,readonly", "--mount", "type=bind,src=" + inputDir + ",dst=/input,readonly", "--mount", "type=bind,src=" + outputDir + ",dst=/output", "--log-driver", "none", "--interactive"}
 }
 
 // Container removal uses a separate context: cancellation must not prevent kill.
@@ -54,10 +58,8 @@ func removeNativeContainer(name string) error {
 
 func runNativeContainer(ctx context.Context, name, runtimeDir, inputDir, outputDir, requestID string, contractVersion int) (stdout, stderr []byte, receipt map[string]any, err error) {
 	receipt = map[string]any{"cleanupVerified": true}
-	for _, p := range []string{runtimeDir, inputDir, outputDir} {
-		if !filepath.IsAbs(p) || strings.Contains(p, ",") {
-			return nil, nil, receipt, errors.New("invalid native mount path")
-		}
+	if err = validateNativeMountPaths(runtimeDir, inputDir, outputDir); err != nil {
+		return nil, nil, receipt, err
 	}
 	startupDeadline := time.Now().Add(30 * time.Second)
 	if err = probeNativeContainer(ctx); err != nil {
@@ -153,6 +155,15 @@ func runNativeContainer(ctx context.Context, name, runtimeDir, inputDir, outputD
 	return
 }
 
+func validateNativeMountPaths(paths ...string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || strings.Contains(p, ",") {
+			return errors.New("invalid native mount path")
+		}
+	}
+	return nil
+}
+
 func validateNativeResultLines(data []byte) (json.RawMessage, error) {
 	var result json.RawMessage
 	for _, line := range bytes.Split(data, []byte{'\n'}) {
@@ -235,10 +246,14 @@ func nativeContainerOwner(name string) string {
 	return "test"
 }
 func reconcileNativeContainers(ctx context.Context, agentID string) error {
+	return reconcileOwnedNativeContainers(ctx, agentID, "shape")
+}
+
+func reconcileOwnedNativeContainers(ctx context.Context, agentID, kind string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	owner := hashNative([]byte(agentID))[:12]
-	out, err := exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet", "--filter", "label=io.deltatronix.shape-native=true", "--filter", "label=io.deltatronix.shape-owner="+owner).Output()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "--all", "--quiet", "--filter", "label=io.deltatronix."+kind+"-native=true", "--filter", "label=io.deltatronix."+kind+"-owner="+owner).Output()
 	if err != nil {
 		return err
 	}
@@ -390,17 +405,7 @@ func publishNativeControls(ctx context.Context, name, inputDir, requestID string
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer readCancel()
-	cmd := exec.CommandContext(readCtx, "docker", "exec", name, "/bin/cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/cpu.max")
-	out := &boundedoutput.Buffer{Max: 4096, Overflow: readCancel}
-	stderr := &boundedoutput.Buffer{Max: 4096, Overflow: readCancel}
-	cmd.Stdout = out
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("read native cgroup controls: %w", err)
-	}
-	controls, err := parseNativeCgroupControls(out.Bytes(), requestID)
+	controls, err := readNativeCgroupControls(ctx, name, requestID)
 	if err != nil {
 		return err
 	}
@@ -423,6 +428,19 @@ func publishNativeControls(ctx context.Context, name, inputDir, requestID string
 		return err
 	}
 	return os.Rename(file.Name(), filepath.Join(inputDir, "controls.json"))
+}
+
+func readNativeCgroupControls(ctx context.Context, name, requestID string) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "exec", name, "/bin/cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/cpu.max")
+	out := &boundedoutput.Buffer{Max: 4096, Overflow: cancel}
+	cmd.Stdout = out
+	cmd.Stderr = &boundedoutput.Buffer{Max: 4096, Overflow: cancel}
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("read native cgroup controls: %w", err)
+	}
+	return parseNativeCgroupControls(out.Bytes(), requestID)
 }
 func parseNativeCgroupControls(data []byte, requestID string) (map[string]any, error) {
 	fields := strings.Fields(string(data))

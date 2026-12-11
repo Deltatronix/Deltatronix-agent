@@ -439,8 +439,9 @@ tag is pushed. Maintainers with push access to `Deltatronix/Deltatronix-agent`:
    ```
 
 4. The workflow refuses a tag that differs from `version.go`, runs the tests,
-   builds the six files listed under [Download a release](#download-a-release)
-   on native runners, and publishes them as the GitHub release for the tag.
+   builds six desktop binaries and two Linux headless binaries listed under
+   [Download a release](#download-a-release), and publishes them as the GitHub
+   release for the tag.
    Watch it with `gh run watch` and check the release page lists every file.
 5. On a Mac, download the `darwin-arm64` file and pair and run it once to
    confirm it connects.
@@ -450,8 +451,9 @@ repository's own `GITHUB_TOKEN`. A failed run publishes nothing; fix the cause
 on `master`, delete the tag (`git push origin :v0.2.0`, `git tag -d v0.2.0`),
 and tag again.
 
-Issues and pull requests are disabled for this repository. Developers can fork,
-clone, and build the agent, and keep their changes in their own forks.
+Issues are disabled. Authorized maintainers use pull requests from branches in
+this repository. Developers can fork, clone, and build the agent, and keep
+changes in their own forks.
 
 ### Offline Pack runtime release review (prerequisite)
 
@@ -623,10 +625,10 @@ atomic settlement. No production job dispatch or registration behavior changes.
 Historical offline fixtures without an optional artifact revision remain valid;
 when supplied, the numeric artifact revision must match their scope.
 
-### Explicit paired HTTP fixture command (prerequisite)
+### Explicit paired HTTP known-job command
 
 `dtx-agent pack-http-fixture --policy <independent-policy.json>` exercises one
-known job against the private, unattached Backend Pack HTTP controller. It
+known job against the private Backend Pack HTTP controller. It
 requires an explicit isolated `DTX_AGENT_CONFIG_DIR`, its existing paired
 `config.json`, and independently approved `pack-runner.json` signed-runtime
 selection. A literal loopback API origin remains the default. To select the
@@ -634,8 +636,8 @@ project's canonical HTTPS API, an operator must also pass
 `--approve-api https://api.deltatronix.io`, exactly matching the isolated profile.
 The existing canonical `defaultAPI` owns that hostname. Other remote hosts/ports,
 alternate paths, URL credentials/query/fragments, redirects and environment
-proxies are refused. No daemon job handler or backend policy is enabled by the
-flag. This source change does not connect to the live API.
+proxies are refused. The command requires an independently enabled Backend policy
+for the selected contract.
 
 The local policy shape is `{ "jobId": "known-job", "attempt": 1, "input": ... }`,
 where `input` contains the independently approved user/project/Pack, explicit
@@ -658,8 +660,105 @@ Claim/result requests are never automatically retried. A network error can leave
 a claimed job requiring the existing server lease-expiry/recovery owner; this
 command adds no retry/lease state machine or automatic re-enqueue.
 
-The daemon's registration and legacy Shape/chat/vision paths remain unchanged.
-The Backend controller is not mounted in production, and its service has no
-default execution policy. This fixture command is not deployed host acceptance,
-production runtime distribution, paid execution, document saving, hard process
-memory confinement or final engineering readiness.
+Contract 1 uses the existing approval and `/compute/pack-jobs/{jobId}` route.
+For contract 2, put a separate `pack-runner-v2.json` in the same isolated
+profile. Use the same approval fields and a signed V2 descriptor for Deno 2.9.8
+and the current host platform. Pack core 0.1.5 uses reviewed worker-host commit
+`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6` for asset-free evaluation. Retained
+reference clearance requires Pack core 0.1.6 and reviewed worker-host commit
+`95afac14d53f5389f7304e247c682a04aabe823d`. Saved SVG/DXF evaluation also supports
+retained references and uses the authoritative Pack core 0.1.6 entry with
+reviewed worker-host commit `aaf3d8d925cdf8c7197ae3ed9a62d1a6d34f34ab`.
+The operator supplies the independently approved public key, signer ID, and
+exact `pack-readonly-v2-<SHA256>` artifact ID.
+The existing offline release CLI signs and verifies contract 1.
+
+```sh
+dtx-agent pack-http-fixture --contract-version 2 --policy <independent-policy.json>
+```
+
+The explicit version and verified local profile choose `/compute/pack-jobs/v2/{jobId}`.
+The V2 supervisor gives the reviewed worker the validated current fence and
+input, then checks the exact structured result before posting under the renewed
+lease deadline. An optional `input.references` manifest binds up to eight saved
+reference operations by index, type, SHA-256, and byte count. The Companion
+fetches each exact reference through the paired lease before renewal, with
+limits of 8 MiB per reference and 16 MiB total. It stages the verified bytes
+in the worker's private job directory. A measured row must match a declared
+operation and a solved, calibrated cavity.
+
+For a saved SVG or DXF import, `input.dieline` binds the saved asset ID,
+SHA-256 and exact byte count. The Companion fetches the dieline under the same
+lease and stages it as `job/dieline.bin`. The dieline limit is 10 MiB and the
+snapshot plus all sidecars are limited to 32 MiB.
+
+The paired WebSocket continues to use the contract 1 advertisement. The
+explicit command processes one known job under its approved lease.
+
+### Optional automatic paired Pack V2
+
+On macOS and Linux, the paired Companion can consume queued structured Pack
+evaluations for one approved actor, project, Pack, device and signed runtime.
+An operator independently creates `pack-runner-v2-auto.json` in the pairing
+profile. Use the same signed-release approval fields as `pack-runner-v2.json`,
+with one entry in `projectIds`, `catalogVersion` set to `2`, and the approved
+`userId` and `packId`. For example:
+
+```json
+{
+  "catalogVersion": 2,
+  "apiUrl": "https://api.deltatronix.io",
+  "agentId": "your-exact-paired-agent-id",
+  "userId": "your-approved-user-id",
+  "projectIds": ["your-approved-project-id"],
+  "packId": "your-approved-pack-id",
+  "binary": "/absolute/reviewed/pack-readonly",
+  "descriptor": "/absolute/reviewed/descriptor.json",
+  "publicKey": "/absolute/independently-approved/public.pem",
+  "keyId": "independently-approved-signer",
+  "artifactId": "independently-approved-pack-readonly-v2-artifact-id"
+}
+```
+
+The Backend also needs its independent scope and an active Pack MCP read grant.
+After the paired session is configured, an idle Companion looks up one queued
+job at a time. It checks the separately fetched current Backend approval
+against the local scope before claiming the job and holds its usual job slot
+through execution and submission. A disconnected session cancels its worker.
+On reconnect the Companion re-verifies the configured release and checks for
+unclaimed work. An expired claimed attempt is reconciled by Backend.
+Restart the Companion after changing or removing the local approval.
+
+## Paired Pack foam fabrication
+
+The paired Agent reads `pack-foam-runner.json` from its existing config directory
+after the authenticated gateway config arrives. An installer supplies independent
+approval for exactly one `apiUrl`, `agentId`, `projectId`, `packId`, `artifactId`,
+`keyId`, absolute `publicKey` path, and absolute `runtimeDir`. The normal paired
+profile accepts the canonical API. An explicit `DTX_AGENT_CONFIG_DIR` also
+accepts a numeric loopback URL for disposable testing. The runtime directory contains the signed
+`descriptor.json`, `pack-foam` and `replicad_single.wasm`. The Agent verifies the
+separate release key and both runtime files before handing the capsule saved
+bytes. Without this profile foam stays disabled.
+
+The action uses `pack.fabricate_foam_zip` and the dedicated paired Backend
+lease routes. The selected signed artifact determines the contract. V1 accepts
+the existing saved Foam inputs. V2 claims send the independently approved runtime
+ID and accept exact saved SVG or DXF bytes, up to one PCB, and up to one Shape.
+The Agent checks the size and SHA-256 of every staged input and verifies that the
+dependency manifest matches at renewal and publication. The snapshot and all
+dependencies together are limited to 32 MiB.
+
+The Agent launches the capsule in the Linux arm64 cgroup v2 container with
+network disabled, read-only inputs, and a private output mount. The guest
+requests current authority over standard I/O. Only the Agent sees the pairing
+token. It checks the resulting ZIP and submits it once to the Backend's private
+artifact owner. Expiry, loss of pairing, or rejected renewal removes the
+container and its scratch files.
+
+The opt-in `TestPackFoamRealCapsule` and `TestPackFoamV2RealCapsule` checks use a
+loopback server and disposable signing key. Set `DTX_TEST_PACK_FOAM_CAPSULE` and
+`DTX_TEST_PACK_FOAM_FIXTURES` for V1, or `DTX_TEST_PACK_FOAM_V2_CAPSULE` and
+`DTX_TEST_PACK_FOAM_V2_FIXTURES` for V2, to the exact local capsule and prepared
+fixtures. Run `go test -tags headless -run '^TestPackFoam'` with the pinned native
+base image and Linux arm64 cgroup v2 controls.
