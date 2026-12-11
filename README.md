@@ -677,3 +677,37 @@ lease deadline. V2 accepts asset-free evaluations and refuses measured
 reference rows. The paired daemon keeps using the contract 1 profile and
 advertisement. This command processes one known job with the currently approved
 lease and skips queue discovery.
+
+### Optional automatic paired Pack V2
+
+On macOS and Linux, the paired Companion can consume queued structured Pack
+evaluations for one approved actor, project, Pack, device and signed runtime.
+An operator independently creates `pack-runner-v2-auto.json` in the pairing
+profile. Use the same signed-release approval fields as `pack-runner-v2.json`,
+with one entry in `projectIds`, `catalogVersion` set to `2`, and the approved
+`userId` and `packId`. For example:
+
+```json
+{
+  "catalogVersion": 2,
+  "apiUrl": "https://api.deltatronix.io",
+  "agentId": "your-exact-paired-agent-id",
+  "userId": "your-approved-user-id",
+  "projectIds": ["your-approved-project-id"],
+  "packId": "your-approved-pack-id",
+  "binary": "/absolute/reviewed/pack-readonly",
+  "descriptor": "/absolute/reviewed/descriptor.json",
+  "publicKey": "/absolute/independently-approved/public.pem",
+  "keyId": "independently-approved-signer",
+  "artifactId": "independently-approved-pack-readonly-v2-artifact-id"
+}
+```
+
+The Backend also needs its independent scope and an active Pack MCP read grant.
+After the paired session is configured, an idle Companion looks up one queued
+job at a time. It checks the separately fetched current Backend approval
+against the local scope before claiming the job and holds its usual job slot
+through execution and submission. A disconnected session cancels its worker.
+On reconnect the Companion re-verifies the configured release and checks for
+unclaimed work. An expired claimed attempt is reconciled by Backend.
+Restart the Companion after changing or removing the local approval.

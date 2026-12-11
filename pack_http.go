@@ -120,6 +120,12 @@ type pairedPackHTTP struct {
 	input    packruntime.EvaluationInput
 }
 
+type packHTTPStatus int
+
+func (status packHTTPStatus) Error() string {
+	return fmt.Sprintf("Pack fixture request refused (%d); no automatic retry", status)
+}
+
 func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease string, body []byte, status int, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, control.endpoint+path, bytes.NewReader(body))
 	if err != nil {
@@ -140,8 +146,9 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 		return nil, errors.New("Pack fixture request failed; no automatic retry")
 	}
 	defer response.Body.Close()
-	if response.StatusCode != status {
-		return nil, fmt.Errorf("Pack fixture request refused (%d); no automatic retry", response.StatusCode)
+	noJob := path == "/next" && response.StatusCode == http.StatusNoContent
+	if response.StatusCode != status && !noJob {
+		return nil, packHTTPStatus(response.StatusCode)
 	}
 	coding := strings.TrimSpace(strings.Join(response.Header.Values("Content-Encoding"), ","))
 	if response.Uncompressed || (coding != "" && !strings.EqualFold(coding, "identity")) {
@@ -156,6 +163,9 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	if !noStore {
 		return nil, errors.New("Pack fixture response must be no-store")
 	}
+	if noJob {
+		return nil, nil
+	}
 	if path == "/input" && response.ContentLength >= 0 && response.ContentLength != control.input.ByteSize {
 		return nil, errors.New("Pack fixture input length differs")
 	}
@@ -165,6 +175,9 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	}
 	if int64(len(bytes)) > limit {
 		return nil, errors.New("Pack fixture response exceeds limit")
+	}
+	if path == "/next" && len(bytes) == 0 {
+		return nil, errors.New("Pack next response omitted the job hint")
 	}
 	if path == "/input" {
 		if err := packruntime.ValidateSnapshotBytes(bytes, control.input); err != nil {

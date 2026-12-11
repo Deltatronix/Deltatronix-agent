@@ -16,6 +16,22 @@ const maxStructuredRows = 64
 
 var structuredIssueCode = regexp.MustCompile(`^[A-Z][A-Z_0-9]{0,63}$`)
 
+// StructuredJobAdmission is the durable owner binding fetched before claim.
+type StructuredJobAdmission struct {
+	JobID     string          `json:"jobId"`
+	Attempt   int64           `json:"attempt"`
+	RuntimeID string          `json:"runtimeId"`
+	Input     EvaluationInput `json:"input"`
+}
+
+func DecodeStructuredJobAdmission(data []byte) (StructuredJobAdmission, error) {
+	var admission StructuredJobAdmission
+	if len(data) > fixtureMetadataBytes || decodePackJSON(data, &admission, structuredContractVersion) != nil {
+		return StructuredJobAdmission{}, errors.New("invalid structured Pack job admission")
+	}
+	return admission, nil
+}
+
 type structuredIssue struct {
 	Code     string `json:"code"`
 	Severity string `json:"severity"`

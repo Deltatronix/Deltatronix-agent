@@ -127,7 +127,8 @@ func structuredHTTPTestAssignment(t *testing.T, cfg Config, policy packHTTPPolic
 	}
 }
 
-func TestPackHTTPStructuredQualifiedWorker(t *testing.T) {
+func qualifiedStructuredHTTPFixture(t *testing.T) (string, []byte) {
+	t.Helper()
 	binary, snapshotPath := os.Getenv("PACK_V2_FIXTURE_BINARY"), os.Getenv("PACK_V2_FIXTURE_SNAPSHOT")
 	if binary == "" && snapshotPath == "" {
 		t.Skip("set PACK_V2_FIXTURE_BINARY and PACK_V2_FIXTURE_SNAPSHOT to the qualified local artifacts")
@@ -139,6 +140,11 @@ func TestPackHTTPStructuredQualifiedWorker(t *testing.T) {
 	if digestPackHTTPTestBytes(raw) != "23b47492e9985d54bc7d70ec7ac888e747db284869db01ed3fbbab292ed6601e" {
 		t.Fatal("snapshot differs from the qualified fixture")
 	}
+	return binary, raw
+}
+
+func TestPackHTTPStructuredQualifiedWorker(t *testing.T) {
+	binary, raw := qualifiedStructuredHTTPFixture(t)
 	for _, mode := range []string{"success", "V1 claim", "changed renewal", "cancelled renewal", "retired result"} {
 		t.Run(mode, func(t *testing.T) {
 			testStructuredKnownJobHTTP(t, binary, raw, mode)
