@@ -30,10 +30,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	binary := fs.String("binary", "", "exact locally built executable")
 	platform := fs.String("platform", "", "reviewed platform, e.g. darwin-arm64")
 	keyID := fs.String("key-id", "", "release-owner key ID")
+	contractVersion := 1
+	if args[0] == "sign" || args[0] == "verify" {
+		fs.IntVar(&contractVersion, "contract-version", 1, "Pack descriptor contract version (1 or 2)")
+	}
+	var packCoreVersion string
 	var private, source, descriptor, public, artifact, input, principal, approval *string
 	if args[0] == "sign" {
 		private = fs.String("private-key", "", "release-owner PKCS8 Ed25519 PEM file")
 		source = fs.String("worker-host-commit", "", "reviewed full worker-host source commit")
+		fs.StringVar(&packCoreVersion, "pack-core-version", "", "reviewed exact Pack Core version for contract 2")
 	} else {
 		descriptor = fs.String("descriptor", "", "signed descriptor file")
 		public = fs.String("public-key", "", "independently reviewed Ed25519 PEM file")
@@ -51,6 +57,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if fs.NArg() != 0 || *binary == "" || *platform == "" || *keyID == "" {
 		return errors.New("explicit binary, platform and release-owner key ID required")
+	}
+	if contractVersion != 1 && contractVersion != 2 {
+		return errors.New("Pack release contract version must be 1 or 2")
+	}
+	if args[0] == "sign" && (contractVersion == 2) != (packCoreVersion != "") {
+		return errors.New("explicit Pack Core version required for contract 2 signing only")
 	}
 	var f *os.File
 	var err error
@@ -82,7 +94,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !ok {
 			return errors.New("release signing key must be Ed25519")
 		}
-		d, err := packruntime.Build(f, *platform, *source, *keyID, key)
+		var d packruntime.Descriptor
+		if contractVersion == 2 {
+			d, err = packruntime.BuildStructuredRelease(f, *platform, *source, packCoreVersion, *keyID, key)
+		} else {
+			d, err = packruntime.Build(f, *platform, *source, *keyID, key)
+		}
 		if err != nil {
 			return err
 		}
@@ -146,7 +163,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, err = fmt.Fprintln(out, string(result))
 		return err
 	}
-	d, err := packruntime.Verify(data, f, trust)
+	verify := packruntime.Verify
+	if contractVersion == 2 {
+		verify = packruntime.VerifyStructuredRelease
+	}
+	d, err := verify(data, f, trust)
 	if err != nil {
 		return err
 	}

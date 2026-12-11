@@ -79,7 +79,73 @@ func TestOfflineReleaseToolSignsAndVerifies(t *testing.T) {
 	if err := os.WriteFile(binary, []byte("local fixture, not executed"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	signAndVerify(t, binary, dir)
+	d, _, _ := signAndVerify(t, binary, dir)
+	if d.SchemaVersion != 1 || d.PackCoreVersion != "0.1.0" {
+		t.Fatal("offline signing default changed", d.SchemaVersion, d.PackCoreVersion)
+	}
+}
+
+func TestOfflineReleaseToolSignsAndVerifiesReviewedStructuredRelease(t *testing.T) {
+	const platform = "linux-amd64"
+	const source = "a58661454d5465b884d9c0edcc271abd19e16074"
+	const artifact = "pack-readonly-v2-2f166a7510d5ca4ea0ea73c59bcac27a0a5e63ac2e1c521aaa6e9e788ac8277b"
+	dir := t.TempDir()
+	private, public := keys(t, dir)
+	binary := filepath.Join(dir, "pack-readonly")
+	data := []byte("local structured executable fixture")
+	if err := os.WriteFile(binary, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sign := []string{"sign", "--binary", binary, "--platform", platform, "--worker-host-commit", source, "--key-id", "ephemeral-local-test", "--private-key", private}
+	var out bytes.Buffer
+	if err := run(ctx, append(sign, "--contract-version", "2", "--pack-core-version", "0.1.8"), &out); err != nil {
+		t.Fatal(err)
+	}
+	var d packruntime.Descriptor
+	if err := json.Unmarshal(out.Bytes(), &d); err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(data)
+	if d.ArtifactID != artifact || d.SchemaVersion != 2 || d.PackCoreVersion != "0.1.8" || d.WorkerHostCommit != source || d.Platform != platform ||
+		d.Executable.SHA256 != hex.EncodeToString(hash[:]) || d.Executable.Size != int64(len(data)) {
+		t.Fatal("unexpected signed descriptor", d)
+	}
+	descriptor := filepath.Join(dir, "descriptor.json")
+	if err := os.WriteFile(descriptor, out.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	verify := []string{"verify", "--binary", binary, "--descriptor", descriptor, "--platform", platform, "--key-id", "ephemeral-local-test", "--public-key", public}
+	out.Reset()
+	if err := run(ctx, append(verify, "--contract-version", "2", "--artifact-id", artifact), &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Verified " + artifact + " under supplied offline release-review pins; companion trust/configuration unchanged.\n"; out.String() != want {
+		t.Fatalf("verify output: %q", out.String())
+	}
+	for _, extra := range [][]string{
+		{"--contract-version", "2"},
+		{"--contract-version", "2", "--artifact-id", "different"},
+		{"--artifact-id", artifact},
+		{"--artifact-id", artifact, "--contract-version", "3"},
+	} {
+		out.Reset()
+		if err := run(ctx, append(verify, extra...), &out); err == nil || out.Len() != 0 {
+			t.Fatal("unreviewed verification accepted", extra, err)
+		}
+	}
+	for _, extra := range [][]string{
+		{"--contract-version", "2"},
+		{"--contract-version", "2", "--pack-core-version", "0.1.7"},
+		{"--contract-version", "2", "--pack-core-version", "0.1.6"},
+		{"--pack-core-version", "0.1.8"},
+		{"--contract-version", "3", "--pack-core-version", "0.1.8"},
+	} {
+		out.Reset()
+		if err := run(ctx, append(sign, extra...), &out); err == nil || out.Len() != 0 {
+			t.Fatal("unreviewed signing accepted", extra, err)
+		}
+	}
 }
 func TestOfflineReleaseToolRejectsNonRegularInputs(t *testing.T) {
 	dir := t.TempDir()

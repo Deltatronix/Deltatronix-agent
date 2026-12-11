@@ -5,11 +5,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/deltatronix/dtx-agent/internal/runtimeartifact"
 )
 
 func fixture(t *testing.T) (Descriptor, Trust, []byte, ed25519.PrivateKey) {
@@ -120,12 +123,12 @@ func TestStrictDescriptorHasNoTransferOrExecutionControls(t *testing.T) {
 func TestStructuredReleaseRequiresIndependentV2SelectionAndSignature(t *testing.T) {
 	v1, trust, _, _ := fixture(t)
 	const v1ID = "pack-readonly-v1-8281a7dda1d3d3e823023ba38d47d6bb3656bf0bfcb17d94895b02e4ac830a48"
-	const v2ID = "pack-readonly-v2-63337536a322f377b6045a0aea37f5a15505e6c7456a0c5da5d684d0dbc0dec3"
+	const v2ID = "pack-readonly-v2-e92ad5945925608b7c8ba68db370a467b8b71edf1e1cfea021121ce93f6cb7a0"
 	if v1.ArtifactID != v1ID {
 		t.Fatal("V1 canonical release identity changed")
 	}
 	d := v1
-	d.SchemaVersion, d.PackCoreVersion = 2, "0.1.5"
+	d.SchemaVersion, d.PackCoreVersion, d.WorkerHostCommit = 2, "0.1.5", structuredWorkerHostCommit
 	var err error
 	d.ArtifactID, err = artifactID(d)
 	if err != nil || d.ArtifactID != v2ID {
@@ -177,6 +180,65 @@ func TestStructuredReleaseRequiresIndependentV2SelectionAndSignature(t *testing.
 			}
 			if _, err := VerifyStructuredRelease([]byte(changed), unreadable{t}, trust); err == nil || strings.Contains(err.Error(), "native release key") {
 				t.Fatal("tampered descriptor reached signature check", err)
+			}
+		})
+	}
+}
+
+func TestStructuredSigningAndVerificationRequireReviewedSource(t *testing.T) {
+	v1, trust, binary, key := fixture(t)
+	for _, selection := range []struct {
+		core, source string
+		reviewed     bool
+	}{
+		{"0.1.5", structuredWorkerHostCommit, true},
+		{"0.1.6", StructuredRetainedWorkerHostCommit, true},
+		{"0.1.6", StructuredDielineWorkerHostCommit, true},
+		{"0.1.8", structuredDiagnosticsWorkerHostCommit, true},
+		{"0.1.5", StructuredDielineWorkerHostCommit, false},
+		{"0.1.6", structuredDiagnosticsWorkerHostCommit, false},
+		{"0.1.7", structuredDiagnosticsWorkerHostCommit, false},
+		{"0.1.8", StructuredDielineWorkerHostCommit, false},
+	} {
+		t.Run(selection.core+"/"+selection.source[:8], func(t *testing.T) {
+			d, err := BuildStructuredRelease(bytes.NewReader(binary), trust.Platform, selection.source, selection.core, trust.KeyID, key)
+			if selection.reviewed {
+				if err != nil {
+					t.Fatal(err)
+				}
+				pins := trust
+				pins.ArtifactID = d.ArtifactID
+				got, err := VerifyStructuredRelease(encoded(t, d), bytes.NewReader(binary), pins)
+				if err != nil || got != d {
+					t.Fatalf("verify reviewed tuple: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("signed unreviewed tuple")
+			}
+
+			// A good signature from the selected key cannot expand the reviewed tuples.
+			d = v1
+			d.SchemaVersion = 2
+			d.PackCoreVersion, d.WorkerHostCommit = selection.core, selection.source
+			d.ArtifactID, err = artifactID(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields, err := unsigned(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := runtimeartifact.CanonicalJSON(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.Signature.ValueBase64 = base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload))
+			pins := trust
+			pins.ArtifactID = d.ArtifactID
+			if _, err := VerifyStructuredRelease(encoded(t, d), unreadable{t}, pins); err == nil || !strings.Contains(err.Error(), "unsupported Pack release descriptor") {
+				t.Fatal("verified unreviewed tuple", err)
 			}
 		})
 	}
