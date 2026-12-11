@@ -36,11 +36,7 @@ func (a *agent) runAutomaticPack() {
 		log.Print("Automatic Pack runner scope unavailable")
 		return
 	}
-	approvedAPI := ""
-	if approved.APIURL == defaultAPI {
-		approvedAPI = defaultAPI
-	}
-	base, err := packFixtureBase(a.cfg, approvedAPI)
+	base, err := packDaemonBase(a.cfg)
 	if err != nil {
 		log.Print("Automatic Pack runner API unavailable")
 		return
@@ -82,24 +78,13 @@ func (a *agent) runNextPackJob(control pairedPackHTTP, approved packAutomaticApp
 		return errors.New("invalid Pack job hint")
 	}
 	jobID := hint["jobId"]
-	a.mu.Lock()
-	if a.busy || a.ctx.Err() != nil {
-		a.mu.Unlock()
-		return nil
-	}
-	a.busy = true
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.jobs[jobID] = cancel
-	a.mu.Unlock()
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		delete(a.jobs, jobID)
-		a.busy = false
-		a.mu.Unlock()
-	}()
+	return a.withPackJobSlot(jobID, func(ctx context.Context) error {
+		return a.runApprovedPackJob(ctx, jobID, control, approved, selection)
+	})
+}
 
-	data, err = control.request(ctx, http.MethodGet, "/"+jobID+"/preflight", "", nil, http.StatusOK, packHTTPMetadataBytes)
+func (a *agent) runApprovedPackJob(ctx context.Context, jobID string, control pairedPackHTTP, approved packAutomaticApproval, selection *packRunnerSelection) error {
+	data, err := control.request(ctx, http.MethodGet, "/"+jobID+"/preflight", "", nil, http.StatusOK, packHTTPMetadataBytes)
 	if err != nil {
 		return err
 	}

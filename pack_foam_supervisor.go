@@ -219,6 +219,7 @@ func (a *agent) packFoamLoop() {
 	client := packFoamHTTP{base: profile.APIURL, token: a.cfg.AgentToken, client: &http.Client{
 		Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
+	defer client.client.CloseIdleConnections()
 	assertApproved := func() error {
 		current, err := loadPackFoamProfile(a.cfg)
 		if err != nil || current == nil || *current != *profile {
@@ -243,24 +244,18 @@ func (a *agent) packFoamLoop() {
 }
 
 func (a *agent) claimPackFoamSlot(client packFoamHTTP, profile packFoamProfile, assertApproved func() error) {
-	a.mu.Lock()
-	if a.busy || a.ctx.Err() != nil {
-		a.mu.Unlock()
-		return
-	}
-	a.busy = true
-	a.mu.Unlock()
-	defer func() { a.mu.Lock(); a.busy = false; a.mu.Unlock() }()
-	if err := reconcileOwnedNativeContainers(a.ctx, a.cfg.AgentID, "foam"); err != nil {
-		log.Printf("Pack foam cannot verify cleanup of earlier containers")
-		return
-	}
-	claimCtx, stopClaim := context.WithTimeout(a.ctx, 3*time.Second)
-	claim, err := client.claim(claimCtx, profile)
-	stopClaim()
-	if err == nil && claim != nil {
-		err = runClaimedPackFoam(a.ctx, client, profile, claim, assertApproved)
-	}
+	err := a.withPackJobSlot("", func(ctx context.Context) error {
+		if err := reconcileOwnedNativeContainers(ctx, a.cfg.AgentID, "foam"); err != nil {
+			return errors.New("Pack foam cannot verify cleanup of earlier containers")
+		}
+		claimCtx, stopClaim := context.WithTimeout(ctx, 3*time.Second)
+		claim, err := client.claim(claimCtx, profile)
+		stopClaim()
+		if err != nil || claim == nil {
+			return err
+		}
+		return runClaimedPackFoam(ctx, client, profile, claim, assertApproved)
+	})
 	if err != nil && a.ctx.Err() == nil {
 		log.Printf("Pack foam claim or execution refused")
 	}
