@@ -669,8 +669,9 @@ memory confinement or final engineering readiness.
 The paired Agent reads `pack-foam-runner.json` from its existing config directory
 after the authenticated gateway config arrives. An installer supplies independent
 approval for exactly one `apiUrl`, `agentId`, `projectId`, `packId`, `artifactId`,
-`keyId`, absolute `publicKey` path, and absolute `runtimeDir`. The paired policy
-expects the canonical API. The runtime directory contains the signed
+`keyId`, absolute `publicKey` path, and absolute `runtimeDir`. The normal paired
+profile accepts the canonical API. An explicit `DTX_AGENT_CONFIG_DIR` also
+accepts a numeric loopback URL for disposable testing. The runtime directory contains the signed
 `descriptor.json`, `pack-foam` and `replicad_single.wasm`. The Agent verifies the
 separate release key and both runtime files before handing the capsule saved
 bytes. Without this profile foam stays disabled.

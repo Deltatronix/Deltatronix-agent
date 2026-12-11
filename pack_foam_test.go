@@ -46,6 +46,32 @@ func TestPackFoamRefusesForeignDeviceAndRuntime(t *testing.T) {
 	}
 }
 
+func TestPackFoamIsolatedLoopbackProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DTX_AGENT_CONFIG_DIR", dir)
+	profile := packFoamProfile{AgentID: "approved-agent", ProjectID: "approved-project", PackID: "approved-pack",
+		KeyID: "approved-key", RuntimeDir: dir, PublicKey: filepath.Join(dir, "public.pem")}
+	for _, candidate := range []struct {
+		api     string
+		allowed bool
+	}{
+		{defaultAPI, true}, {"http://127.0.0.1:4123", true}, {"http://localhost:4123", false}, {"https://example.test", false},
+	} {
+		profile.APIURL = candidate.api
+		data, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pack-foam-runner.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		selected, err := loadPackFoamProfile(Config{APIURL: candidate.api, AgentID: profile.AgentID, AgentToken: "fixture-pairing"})
+		if candidate.allowed != (selected != nil && err == nil) {
+			t.Fatalf("unexpected local approval for %s: %v", candidate.api, err)
+		}
+	}
+}
+
 func newFoamTestClaim(profile packFoamProfile, source *foamSource, snapshot []byte) *foamClaim {
 	job := &foamClaim{foamAssignment: foamAssignment{foamIdentity: foamIdentity{
 		ContractVersion: 1, Action: packFoamAction, Fence: foamFence{JobID: "fixture-foam-job", Attempt: 1,

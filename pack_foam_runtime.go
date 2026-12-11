@@ -69,10 +69,18 @@ func loadPackFoamProfile(cfg Config) (*packFoamProfile, error) {
 		return nil, err
 	}
 	var profile packFoamProfile
-	if decodePackHTTP(data, &profile) != nil || cfg.AgentToken == "" || cfg.APIURL != defaultAPI || profile.APIURL != cfg.APIURL || profile.AgentID != cfg.AgentID ||
+	if decodePackHTTP(data, &profile) != nil || profile.APIURL != cfg.APIURL || profile.AgentID != cfg.AgentID ||
 		!packHTTPID.MatchString(profile.AgentID) || !packHTTPID.MatchString(profile.ProjectID) || !packHTTPID.MatchString(profile.PackID) ||
 		!packHTTPID.MatchString(profile.KeyID) || !filepath.IsAbs(profile.RuntimeDir) || !filepath.IsAbs(profile.PublicKey) {
 		return nil, errors.New("Pack foam runner independent approval is unavailable")
+	}
+	approvedAPI := defaultAPI
+	if cfg.APIURL != defaultAPI && os.Getenv("DTX_AGENT_CONFIG_DIR") != "" {
+		approvedAPI = ""
+	}
+	profile.APIURL, err = packFixtureBase(cfg, approvedAPI)
+	if err != nil {
+		return nil, errors.New("Pack foam runner requires the canonical API or an explicitly isolated loopback profile")
 	}
 	return &profile, nil
 }
