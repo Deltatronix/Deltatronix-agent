@@ -125,11 +125,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			}
 			var required struct {
 				Input struct {
-					Version *int64 `json:"version"`
+					Version    *int64          `json:"version"`
+					References json.RawMessage `json:"references"`
 				} `json:"input"`
 			}
 			if json.Unmarshal(approvalJSON, &required) != nil || required.Input.Version == nil {
 				return errors.New("approval requires explicit saved numeric version")
+			}
+			if required.Input.References != nil {
+				return errors.New("Pack contract 1 refuses reference manifests")
 			}
 			result, err = packruntime.RunAssignment(ctx, data, *binary, *input, packruntime.Principal{Kind: kind, ID: id}, pins, trust)
 		} else {

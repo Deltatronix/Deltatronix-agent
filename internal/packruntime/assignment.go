@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -25,14 +26,22 @@ type EvaluationFence struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 type EvaluationInput struct {
-	UserID      string `json:"userId"`
-	ProjectID   string `json:"projectId"`
-	PackID      string `json:"packId"`
-	Version     int64  `json:"version"`
-	SnapshotID  string `json:"snapshotId"`
-	ContentHash string `json:"contentHash"`
-	ByteSize    int64  `json:"byteSize"`
+	UserID      string         `json:"userId"`
+	ProjectID   string         `json:"projectId"`
+	PackID      string         `json:"packId"`
+	Version     int64          `json:"version"`
+	SnapshotID  string         `json:"snapshotId"`
+	ContentHash string         `json:"contentHash"`
+	ByteSize    int64          `json:"byteSize"`
+	References  []ReferencePin `json:"references,omitempty"`
 }
+
+func (i EvaluationInput) Equal(other EvaluationInput) bool {
+	return i.UserID == other.UserID && i.ProjectID == other.ProjectID && i.PackID == other.PackID &&
+		i.Version == other.Version && i.SnapshotID == other.SnapshotID && i.ContentHash == other.ContentHash &&
+		i.ByteSize == other.ByteSize && (i.References == nil) == (other.References == nil) && slices.Equal(i.References, other.References)
+}
+
 type AssignmentApproval struct {
 	Fence EvaluationFence `json:"fence"`
 	Input EvaluationInput `json:"input"`
@@ -72,7 +81,10 @@ func validateApprovedAssignment(caller Principal, approved AssignmentApproval, t
 	if caller.Kind != "user" || caller.ID != i.UserID || f.Attempt < 1 || f.Attempt > maxSafeInteger || f.ExpiresAt <= 0 || f.ExpiresAt > maxSafeInteger || i.Version < 0 || i.Version > maxSafeInteger || i.ByteSize <= 0 || i.ByteSize > fixtureSnapshotBytes || !sha.MatchString(i.ContentHash) || f.RuntimeID != trust.ArtifactID || !validRuntimeID(f.RuntimeID, version) {
 		return errors.New("invalid approved assignment scope/runtime")
 	}
-	return nil
+	if version != structuredContractVersion && i.References != nil {
+		return errors.New("Pack contract 1 refuses reference manifests")
+	}
+	return i.ValidateReferences()
 }
 
 func validateAssignmentMetadata(data []byte, caller Principal, approved AssignmentApproval, trust Trust, version int) (EvaluationAssignment, error) {
@@ -83,17 +95,21 @@ func validateAssignmentMetadata(data []byte, caller Principal, approved Assignme
 	// Saved version zero is valid; absent/null must not silently become zero.
 	var shape struct {
 		Input struct {
-			Version *int64 `json:"version"`
+			Version    *int64          `json:"version"`
+			References json.RawMessage `json:"references"`
 		} `json:"input"`
 	}
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
 		return assignment, errors.New("assignment requires explicit saved version")
 	}
+	if version != structuredContractVersion && shape.Input.References != nil {
+		return assignment, errors.New("Pack contract 1 refuses reference manifests")
+	}
 	if err := validateApprovedAssignment(caller, approved, trust, version); err != nil {
 		return assignment, err
 	}
 	f, i := approved.Fence, approved.Input
-	if assignment.ContractVersion != version || assignment.Action != packEvaluationAction || assignment.Fence != f || assignment.Input != i {
+	if assignment.ContractVersion != version || assignment.Action != packEvaluationAction || assignment.Fence != f || !assignment.Input.Equal(i) {
 		return assignment, errors.New("assignment differs from independently approved current pins")
 	}
 	var task readTask
@@ -109,11 +125,18 @@ func validateAssignmentMetadata(data []byte, caller Principal, approved Assignme
 
 // ValidateSnapshotBytes proves exact raw bytes independently of transport headers.
 func ValidateSnapshotBytes(snapshot []byte, input EvaluationInput) error {
-	sum := sha256.Sum256(snapshot)
-	if int64(len(snapshot)) != input.ByteSize || hex.EncodeToString(sum[:]) != input.ContentHash {
+	if !matchesPinnedBytes(snapshot, input.ByteSize, input.ContentHash) {
 		return errors.New("assignment snapshot bytes differ")
 	}
 	return nil
+}
+
+func matchesPinnedBytes(data []byte, size int64, hash string) bool {
+	if int64(len(data)) != size {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]) == hash
 }
 
 func assignmentScope(i EvaluationInput) readScope {

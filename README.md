@@ -660,9 +660,11 @@ command adds no retry/lease state machine or automatic re-enqueue.
 
 Contract 1 uses the existing approval and `/compute/pack-jobs/{jobId}` route.
 For contract 2, put a separate `pack-runner-v2.json` in the same isolated
-profile. Use the same approval fields and a signed V2 descriptor for Pack core
-0.1.5, Deno 2.9.8, the current host platform, and reviewed worker-host commit
-`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6`. The operator supplies the independently
+profile. Use the same approval fields and a signed V2 descriptor for Deno 2.9.8
+and the current host platform. Pack core 0.1.5 uses reviewed worker-host commit
+`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6` for asset-free evaluation. Retained
+reference clearance requires Pack core 0.1.6 and reviewed worker-host commit
+`95afac14d53f5389f7304e247c682a04aabe823d`. The operator supplies the independently
 approved public key, signer ID, and exact `pack-readonly-v2-<SHA256>` artifact ID.
 The existing offline release CLI signs and verifies contract 1.
 
@@ -673,10 +675,15 @@ dtx-agent pack-http-fixture --contract-version 2 --policy <independent-policy.js
 The explicit version and verified local profile choose `/compute/pack-jobs/v2/{jobId}`.
 The V2 supervisor gives the reviewed worker the validated current fence and
 input, then checks the exact structured result before posting under the renewed
-lease deadline. V2 accepts asset-free evaluations and refuses measured
-reference rows. The paired daemon keeps using the contract 1 profile and
-advertisement. This command processes one known job with the currently approved
-lease and skips queue discovery.
+lease deadline. An optional `input.references` manifest binds up to eight saved
+reference operations by index, type, SHA-256, and byte count. The Companion
+fetches each exact reference through the paired lease before renewal, with
+limits of 8 MiB per reference and 16 MiB total. It stages the verified bytes
+in the worker's private job directory. A measured row must match a declared
+operation and a solved, calibrated cavity.
+
+The paired WebSocket continues to use the contract 1 advertisement. The
+explicit command processes one known job under its approved lease.
 
 ### Optional automatic paired Pack V2
 

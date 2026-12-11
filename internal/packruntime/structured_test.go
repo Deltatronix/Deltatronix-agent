@@ -35,7 +35,7 @@ func TestStructuredAssignmentRequiresExactCurrentV2Pins(t *testing.T) {
 	assignment, snapshot, caller, approval, trust, now := structuredAssignmentFixture(t)
 	data := marshalStructuredTest(t, assignment)
 	got, err := ValidateStructuredAssignmentMetadata(data, caller, approval, trust, now)
-	if err != nil || got.Fence != approval.Fence || got.Input != approval.Input {
+	if err != nil || got.Fence != approval.Fence || !got.Input.Equal(approval.Input) {
 		t.Fatalf("structured assignment: %+v %v", got, err)
 	}
 	if err := ValidateSnapshotBytes(snapshot, got.Input); err != nil {

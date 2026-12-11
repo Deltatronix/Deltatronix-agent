@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"time"
 )
 
@@ -29,6 +30,9 @@ func DecodeStructuredJobAdmission(data []byte) (StructuredJobAdmission, error) {
 	if len(data) > fixtureMetadataBytes || decodePackJSON(data, &admission, structuredContractVersion) != nil {
 		return StructuredJobAdmission{}, errors.New("invalid structured Pack job admission")
 	}
+	if err := admission.Input.ValidateReferences(); err != nil {
+		return StructuredJobAdmission{}, err
+	}
 	return admission, nil
 }
 
@@ -37,8 +41,9 @@ type structuredIssue struct {
 	Severity string `json:"severity"`
 }
 
-// RunStructuredAssignment executes one signed portable worker against admitted, asset-free bytes.
-func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary string, assignment, snapshot []byte, caller Principal, approved AssignmentApproval, trust Trust) (json.RawMessage, error) {
+// RunStructuredAssignment executes one signed portable worker against the admitted
+// snapshot and the verified reference bytes in manifest order.
+func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary string, assignment, snapshot []byte, references [][]byte, caller Principal, approved AssignmentApproval, trust Trust) (json.RawMessage, error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil, errors.New("fixture process supervision currently requires macOS or Linux")
 	}
@@ -55,6 +60,19 @@ func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary stri
 	if err := ValidateSnapshotBytes(snapshot, approved.Input); err != nil {
 		return nil, err
 	}
+	if len(references) != len(approved.Input.References) {
+		return nil, errors.New("assignment reference bytes do not match the manifest")
+	}
+	var retained map[int64][]byte
+	if len(references) != 0 {
+		retained = make(map[int64][]byte, len(references))
+		for i, pin := range approved.Input.References {
+			if err := pin.ValidateBytes(references[i]); err != nil {
+				return nil, err
+			}
+			retained[pin.OperationIndex] = references[i]
+		}
+	}
 	authority, err := json.Marshal(struct {
 		ContractVersion int    `json:"contractVersion"`
 		Action          string `json:"action"`
@@ -64,7 +82,7 @@ func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary stri
 		return nil, err
 	}
 	files := map[string][]byte{"assignment.json": assignment, "snapshot.json": snapshot}
-	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, structuredContractVersion, "--authority="+string(authority))
+	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, retained, structuredContractVersion, "--authority="+string(authority))
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +95,23 @@ func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary stri
 	return json.RawMessage(bytes.TrimSpace(data)), nil
 }
 
-// These fields mirror the asset-free subset of Pack's structured evaluation.
+type structuredReferenceResult struct {
+	OperationIndex  int64  `json:"operationIndex"`
+	Type            string `json:"type"`
+	State           string `json:"state"`
+	Fit             string `json:"fit,omitempty"`
+	OperationStatus string `json:"operationStatus,omitempty"`
+	SideClearanceMM *struct {
+		MinX float64 `json:"minX"`
+		MaxX float64 `json:"maxX"`
+		MinY float64 `json:"minY"`
+		MaxY float64 `json:"maxY"`
+		MinZ float64 `json:"minZ"`
+		MaxZ float64 `json:"maxZ"`
+	} `json:"sideClearanceMm,omitempty"`
+}
+
+// These fields mirror Pack's structured evaluation receipt.
 type structuredEvaluation struct {
 	ContractVersion    int  `json:"contractVersion"`
 	TerminalFoldSolved bool `json:"terminalFoldSolved"`
@@ -85,14 +119,10 @@ type structuredEvaluation struct {
 		SizeMM           []float64 `json:"sizeMm"`
 		CalibratedForFit bool      `json:"calibratedForFit"`
 	} `json:"cavity"`
-	OperationIssues []structuredIssue `json:"operationIssues"`
-	CavityIssues    []structuredIssue `json:"cavityIssues"`
-	References      []struct {
-		OperationIndex int64  `json:"operationIndex"`
-		Type           string `json:"type"`
-		State          string `json:"state"`
-	} `json:"references"`
-	Omitted struct {
+	OperationIssues []structuredIssue           `json:"operationIssues"`
+	CavityIssues    []structuredIssue           `json:"cavityIssues"`
+	References      []structuredReferenceResult `json:"references"`
+	Omitted         struct {
 		OperationIssues int64 `json:"operationIssues"`
 		CavityIssues    int64 `json:"cavityIssues"`
 		References      int64 `json:"references"`
@@ -122,10 +152,10 @@ func ValidateStructuredEvaluationResult(data []byte, caller Principal, approved 
 	if len(data) > fixtureResultBytes || decodePackJSON(data, &result, structuredContractVersion) != nil {
 		return EvaluationResult{}, errors.New("invalid bounded structured Pack result")
 	}
-	if result.ContractVersion != structuredContractVersion || result.Action != packEvaluationAction || result.Fence != approved.Fence || result.Input != approved.Input {
+	if result.ContractVersion != structuredContractVersion || result.Action != packEvaluationAction || result.Fence != approved.Fence || !result.Input.Equal(approved.Input) {
 		return EvaluationResult{}, errors.New("structured result differs from independently approved current pins")
 	}
-	if err := validateStructuredDetails(result.Result); err != nil {
+	if err := validateStructuredDetails(result.Result, approved.Input.References); err != nil {
 		return EvaluationResult{}, err
 	}
 	return result, nil
@@ -138,9 +168,12 @@ func validateStructuredExpiry(fence EvaluationFence, now time.Time) error {
 	return nil
 }
 
-func validateStructuredDetails(data json.RawMessage) error {
+func validateStructuredDetails(data json.RawMessage, references []ReferencePin) error {
 	var details structuredEvaluation
 	invalid := errors.New("invalid asset-free structured Pack evaluation")
+	if len(references) != 0 {
+		invalid = errors.New("invalid retained structured Pack evaluation")
+	}
 	if decodePackJSON(data, &details, structuredContractVersion) != nil || details.ContractVersion != structuredContractVersion {
 		return invalid
 	}
@@ -163,8 +196,30 @@ func validateStructuredDetails(data json.RawMessage) error {
 	if details.References == nil || len(details.References) > maxStructuredRows {
 		return invalid
 	}
+	seen := map[int64]bool{}
 	for _, row := range details.References {
-		if row.State != "unavailable" || row.OperationIndex < 0 || row.OperationIndex > maxSafeInteger || (row.Type != "REFERENCE_ASSEMBLY" && row.Type != "REFERENCE_PCB") {
+		if row.OperationIndex < 0 || row.OperationIndex > maxSafeInteger || !packReferenceType(row.Type) {
+			return invalid
+		}
+		if len(references) != 0 && seen[row.OperationIndex] {
+			return invalid
+		}
+		seen[row.OperationIndex] = true
+		switch row.State {
+		case "unavailable":
+			if row.Fit != "" || row.OperationStatus != "" || row.SideClearanceMM != nil {
+				return invalid
+			}
+		case "measured":
+			pinned := slices.ContainsFunc(references, func(pin ReferencePin) bool {
+				return row.OperationIndex == pin.OperationIndex && row.Type == pin.Type
+			})
+			if !pinned || details.Cavity == nil || !details.Cavity.CalibratedForFit || row.SideClearanceMM == nil ||
+				(row.Fit != "envelope_clear" && row.Fit != "clearance_low" && row.Fit != "envelope_collision") ||
+				(row.OperationStatus != "OK" && row.OperationStatus != "INCOMPLETE" && row.OperationStatus != "ERROR") {
+				return invalid
+			}
+		default:
 			return invalid
 		}
 	}

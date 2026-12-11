@@ -30,6 +30,11 @@ import (
 
 func installStructuredHTTPProfile(t *testing.T, cfg Config, binary string) (packruntime.Descriptor, packruntime.Trust) {
 	t.Helper()
+	return installPackHTTPRelease(t, cfg, binary, "0.1.5", "6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6")
+}
+
+func installPackHTTPRelease(t *testing.T, cfg Config, binary, coreVersion, workerCommit string) (packruntime.Descriptor, packruntime.Trust) {
+	t.Helper()
 	file, err := os.Open(binary)
 	if err != nil {
 		t.Fatal(err)
@@ -42,8 +47,8 @@ func installStructuredHTTPProfile(t *testing.T, cfg Config, binary string) (pack
 	}
 	d := packruntime.Descriptor{
 		SchemaVersion: 2, Domain: "pack", Action: "pack.evaluate_snapshot",
-		Platform: runtime.GOOS + "-" + runtime.GOARCH, DenoVersion: "2.9.8", PackCoreVersion: "0.1.5",
-		WorkerHostCommit: "6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6",
+		Platform: runtime.GOOS + "-" + runtime.GOARCH, DenoVersion: "2.9.8", PackCoreVersion: coreVersion,
+		WorkerHostCommit: workerCommit,
 		Executable:       packruntime.Executable{Name: "pack-readonly", SHA256: hex.EncodeToString(hash.Sum(nil)), Size: size},
 	}
 	var fields map[string]any

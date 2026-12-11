@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,11 +72,15 @@ func validatePackHTTPPolicy(data []byte, selection *packRunnerSelection) (packHT
 	}
 	var shape struct {
 		Input struct {
-			Version *int64 `json:"version"`
+			Version    *int64          `json:"version"`
+			References json.RawMessage `json:"references"`
 		} `json:"input"`
 	}
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
 		return policy, errors.New("Pack fixture policy requires explicit saved version")
+	}
+	if shape.Input.References != nil && (selection.verified.SchemaVersion != structuredPackVersion || len(policy.Input.References) == 0) {
+		return policy, errors.New("Pack fixture policy has an unsupported reference manifest")
 	}
 	return policy, validatePackHTTPPins(policy, selection)
 }
@@ -88,7 +94,10 @@ func validatePackHTTPPins(policy packHTTPPolicy, selection *packRunnerSelection)
 	if policy.Attempt < 1 || policy.Attempt > 9007199254740991 || policy.Input.Version < 0 || policy.Input.Version > 9007199254740991 || policy.Input.ByteSize <= 0 || policy.Input.ByteSize > 16<<20 || !packHTTPHash.MatchString(policy.Input.ContentHash) || !slices.Contains(selection.registration.ProjectIDs, policy.Input.ProjectID) || !selection.verified.ReviewedPortableWorker() {
 		return errors.New("Pack fixture policy or reviewed runtime unavailable")
 	}
-	return nil
+	if len(policy.Input.References) != 0 && !selection.verified.SupportsStructuredReferences() {
+		return errors.New("Pack worker release does not support retained references")
+	}
+	return policy.Input.ValidateReferences()
 }
 func packHTTPAssignment(data []byte, policy packHTTPPolicy, cfg Config, selection *packRunnerSelection, previous *packruntime.EvaluationFence) (packruntime.EvaluationAssignment, packruntime.AssignmentApproval, error) {
 	var assignment packruntime.EvaluationAssignment
@@ -132,7 +141,8 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+control.token)
-	if path == "/input" {
+	reference := strings.HasPrefix(path, "/references/")
+	if path == "/input" || reference {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 	if lease != "" {
@@ -154,10 +164,13 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	if response.Uncompressed || (coding != "" && !strings.EqualFold(coding, "identity")) {
 		return nil, errors.New("Pack fixture refuses encoded responses")
 	}
-	noStore := false
+	noStore, noTransform := false, false
 	for _, directive := range strings.Split(response.Header.Get("Cache-Control"), ",") {
-		if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
+		switch strings.ToLower(strings.TrimSpace(directive)) {
+		case "no-store":
 			noStore = true
+		case "no-transform":
+			noTransform = true
 		}
 	}
 	if !noStore {
@@ -168,6 +181,15 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	}
 	if path == "/input" && response.ContentLength >= 0 && response.ContentLength != control.input.ByteSize {
 		return nil, errors.New("Pack fixture input length differs")
+	}
+	if reference {
+		mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		if !noTransform || err != nil || mediaType != "application/json" {
+			return nil, errors.New("Pack reference response requires JSON without transformation")
+		}
+		if response.ContentLength >= 0 && response.ContentLength != limit {
+			return nil, errors.New("Pack fixture reference length differs")
+		}
 	}
 	bytes, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
@@ -251,11 +273,29 @@ func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection 
 	if err != nil {
 		return err
 	}
-	snapshot, err := control.request(ctx, http.MethodGet, "/input", assignment.Fence.LeaseID, nil, 200, policy.Input.ByteSize)
+	transferCtx := ctx
+	if len(policy.Input.References) != 0 {
+		var stop context.CancelFunc
+		transferCtx, stop = context.WithDeadline(ctx, time.UnixMilli(assignment.Fence.ExpiresAt))
+		defer stop()
+	}
+	snapshot, err := control.request(transferCtx, http.MethodGet, "/input", assignment.Fence.LeaseID, nil, 200, policy.Input.ByteSize)
 	if err != nil {
 		return err
 	}
-	renewed, err := control.request(ctx, http.MethodPost, "/renew", assignment.Fence.LeaseID, nil, 200, packHTTPMetadataBytes)
+	var references [][]byte
+	for _, pin := range policy.Input.References {
+		path := "/references/" + strconv.FormatInt(pin.OperationIndex, 10)
+		data, err := control.request(transferCtx, http.MethodGet, path, assignment.Fence.LeaseID, nil, 200, pin.ByteSize)
+		if err != nil {
+			return err
+		}
+		if err := pin.ValidateBytes(data); err != nil {
+			return err
+		}
+		references = append(references, data)
+	}
+	renewed, err := control.request(transferCtx, http.MethodPost, "/renew", assignment.Fence.LeaseID, nil, 200, packHTTPMetadataBytes)
 	if err != nil {
 		return err
 	}
@@ -269,7 +309,7 @@ func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection 
 		var stop context.CancelFunc
 		ctx, stop = context.WithDeadline(ctx, time.UnixMilli(current.Fence.ExpiresAt))
 		defer stop()
-		result, err = packruntime.RunStructuredAssignment(ctx, selection.descriptor, selection.binary, renewed, snapshot, caller, approval, selection.trust)
+		result, err = packruntime.RunStructuredAssignment(ctx, selection.descriptor, selection.binary, renewed, snapshot, references, caller, approval, selection.trust)
 	} else {
 		directory, createErr := os.MkdirTemp("", "dtx-pack-http-fixture-")
 		if createErr != nil {

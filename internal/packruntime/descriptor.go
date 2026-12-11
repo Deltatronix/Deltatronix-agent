@@ -101,11 +101,11 @@ func artifactID(d Descriptor) (string, error) {
 	return artifactIDPrefix(d.SchemaVersion) + hex.EncodeToString(h[:]), nil
 }
 func validate(d Descriptor, version int) error {
-	packCoreVersion := "0.1.0"
+	supportedCore := d.PackCoreVersion == "0.1.0"
 	if version == structuredContractVersion {
-		packCoreVersion = "0.1.5"
+		supportedCore = d.PackCoreVersion == "0.1.5" || d.SupportsStructuredReferences()
 	}
-	if d.SchemaVersion != version || d.Domain != "pack" || d.Action != packEvaluationAction || d.DenoVersion != "2.9.8" || d.PackCoreVersion != packCoreVersion || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
+	if d.SchemaVersion != version || d.Domain != "pack" || d.Action != packEvaluationAction || d.DenoVersion != "2.9.8" || !supportedCore || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
 		return errors.New("unsupported Pack release descriptor")
 	}
 	switch d.Platform {

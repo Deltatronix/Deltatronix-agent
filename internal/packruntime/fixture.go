@@ -23,6 +23,7 @@ import (
 // PortableWorkerHostCommit pins the reviewed contract 1 UI #157 worker.
 const PortableWorkerHostCommit = "29d7f3cf0a57dd825e499760b6d36adb4842d249"
 const structuredWorkerHostCommit = "6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6"
+const StructuredRetainedWorkerHostCommit = "95afac14d53f5389f7304e247c682a04aabe823d"
 const fixtureWall = 5 * time.Second
 const fixtureMetadataBytes = 64 << 10
 const fixtureSnapshotBytes = 16 << 20
@@ -187,7 +188,7 @@ func RunFixture(ctx context.Context, descriptor []byte, binary, input string, ca
 	if err != nil {
 		return nil, err
 	}
-	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, 1, "--principal="+caller.Kind+":"+caller.ID)
+	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, nil, 1, "--principal="+caller.Kind+":"+caller.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -206,13 +207,19 @@ func (d Descriptor) ReviewedPortableWorker() bool {
 	case 1:
 		return d.WorkerHostCommit == PortableWorkerHostCommit
 	case structuredContractVersion:
-		return d.WorkerHostCommit == structuredWorkerHostCommit
+		return (d.PackCoreVersion == "0.1.5" && d.WorkerHostCommit == structuredWorkerHostCommit) || d.SupportsStructuredReferences()
 	default:
 		return false
 	}
 }
 
-func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string, trust Trust, files map[string][]byte, version int, arg string) (result []byte, err error) {
+// SupportsStructuredReferences binds retained staging to a reviewed worker and native package pair.
+func (d Descriptor) SupportsStructuredReferences() bool {
+	return d.SchemaVersion == structuredContractVersion && d.PackCoreVersion == "0.1.6" &&
+		d.WorkerHostCommit == StructuredRetainedWorkerHostCommit
+}
+
+func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string, trust Trust, files map[string][]byte, references map[int64][]byte, version int, arg string) (result []byte, err error) {
 	directory, err := os.MkdirTemp("", "dtx-pack-fixture-run-")
 	if err != nil {
 		return nil, err
@@ -253,6 +260,9 @@ func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string
 	if !d.ReviewedPortableWorker() {
 		return nil, errors.New("fixture requires reviewed portable worker for this platform")
 	}
+	if len(references) != 0 && !d.SupportsStructuredReferences() {
+		return nil, errors.New("Pack worker release does not support retained references")
+	}
 	if err := os.Chmod(executable, 0500); err != nil {
 		return nil, err
 	}
@@ -263,6 +273,18 @@ func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string
 	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(job, name), data, 0400); err != nil {
 			return nil, err
+		}
+	}
+	if len(references) != 0 {
+		target := filepath.Join(job, "references")
+		if err := os.Mkdir(target, 0700); err != nil {
+			return nil, err
+		}
+		for index, data := range references {
+			name := strconv.FormatInt(index, 10) + ".json"
+			if err := os.WriteFile(filepath.Join(target, name), data, 0400); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
