@@ -439,8 +439,9 @@ tag is pushed. Maintainers with push access to `Deltatronix/Deltatronix-agent`:
    ```
 
 4. The workflow refuses a tag that differs from `version.go`, runs the tests,
-   builds the six files listed under [Download a release](#download-a-release)
-   on native runners, and publishes them as the GitHub release for the tag.
+   builds six desktop binaries and two Linux headless binaries listed under
+   [Download a release](#download-a-release), and publishes them as the GitHub
+   release for the tag.
    Watch it with `gh run watch` and check the release page lists every file.
 5. On a Mac, download the `darwin-arm64` file and pair and run it once to
    confirm it connects.
@@ -450,8 +451,9 @@ repository's own `GITHUB_TOKEN`. A failed run publishes nothing; fix the cause
 on `master`, delete the tag (`git push origin :v0.2.0`, `git tag -d v0.2.0`),
 and tag again.
 
-Issues and pull requests are disabled for this repository. Developers can fork,
-clone, and build the agent, and keep their changes in their own forks.
+Issues are disabled. Authorized maintainers use pull requests from branches in
+this repository. Developers can fork, clone, and build the agent, and keep
+changes in their own forks.
 
 ### Offline Pack runtime release review (prerequisite)
 
