@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 
 	"github.com/deltatronix/dtx-agent/internal/packruntime"
 	"github.com/deltatronix/dtx-agent/internal/runtimeartifact"
@@ -97,17 +98,32 @@ func verifyPackFoamManifest(data []byte, profile packFoamProfile, publicKey stri
 	if err := decodePackHTTP(unsigned, &m); err != nil {
 		return m, err
 	}
-	if m.SchemaVersion != 1 || m.ContractVersion != 1 || m.Domain != "pack" || m.Action != packFoamAction || m.Platform != "linux-arm64" ||
-		m.DenoVersion != "2.9.8" || m.PackCoreVersion != "0.1.5" || m.PackCommit != "5b74840d685b4578e260e67e490fde6db59ab1e1" ||
-		m.PackArchiveSHA256 != "67fcd96a4506d1c4ca4f1851029f6ccd179f418b135e7ed5c448887a4a96d509" ||
+	if m.SchemaVersion != 1 || !m.reviewedPackFoamSource() || m.Domain != "pack" || m.Action != packFoamAction || m.Platform != "linux-arm64" ||
+		m.DenoVersion != "2.9.8" ||
 		!foamGitCommit.MatchString(m.WorkerHostCommit) || !packHTTPHash.MatchString(m.PackDependencyLockSHA256) ||
 		!packHTTPHash.MatchString(m.DenoCompilerSHA256) || !packHTTPHash.MatchString(m.DenoCompilerStubSHA256) ||
 		m.Executable.Name != "pack-foam" || m.Executable.ByteSize < 1 || m.Executable.ByteSize > 128<<20 || !packHTTPHash.MatchString(m.Executable.SHA256) ||
 		m.Wasm.Name != "replicad_single.wasm" || m.Wasm.ByteSize != 11877823 || m.Wasm.SHA256 != foamKernelHash ||
-		m.ArtifactID != profile.ArtifactID || m.ArtifactID != "pack-foam-v1-"+hashNative([]byte(m.Executable.SHA256+"\n"+m.Wasm.SHA256+"\n")) {
+		m.ArtifactID != profile.ArtifactID || m.ArtifactID != "pack-foam-v"+strconv.Itoa(m.ContractVersion)+"-"+hashNative([]byte(m.Executable.SHA256+"\n"+m.Wasm.SHA256+"\n")) {
 		return m, errors.New("Pack foam descriptor differs from the approved immutable artifact")
 	}
 	return m, nil
+}
+
+func (m packFoamManifest) reviewedPackFoamSource() bool {
+	switch m.ContractVersion {
+	case 1:
+		return m.PackCoreVersion == "0.1.5" &&
+			m.PackCommit == "5b74840d685b4578e260e67e490fde6db59ab1e1" &&
+			m.PackArchiveSHA256 == "67fcd96a4506d1c4ca4f1851029f6ccd179f418b135e7ed5c448887a4a96d509"
+	case 2:
+		return m.PackCoreVersion == "0.1.6" &&
+			m.WorkerHostCommit == "91092369fb16a9074b205e326f580338bcf9ff75" &&
+			m.PackCommit == "18512861fe2457af859fdaa2d7be7bd806607d92" &&
+			m.PackArchiveSHA256 == "3bd9050666bc4eedeb9376dd4fe222d2cb8f0994c987b1eaecb9732133e1b0c7"
+	default:
+		return false
+	}
 }
 
 func checkedPackFoamManifest(profile packFoamProfile) (packFoamManifest, error) {

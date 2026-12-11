@@ -14,6 +14,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,35 +79,58 @@ func newFoamTestClaim(profile packFoamProfile, source *foamSource, snapshot []by
 		ContractVersion: 1, Action: packFoamAction, Fence: foamFence{JobID: "fixture-foam-job", Attempt: 1,
 			LeaseID: "c9c390d1-dda4-4c70-9c2c-d5b9b81d3c86", AgentID: profile.AgentID, RuntimeID: profile.ArtifactID},
 		Revision: foamRevision{ProjectID: profile.ProjectID, PackID: profile.PackID, Version: 1, SnapshotID: "fixture-snapshot", ContentHash: hashNative(snapshot)},
-		InsertID: "foam", SourcePin: source},
+		InsertID: "foam", SourcePin: foamWireField[*foamSource]{present: true, value: source}},
 		DeadlineAt: time.Now().Add(25 * time.Second).UnixMilli(), SnapshotBytes: int64(len(snapshot)), DocumentName: "Paired carton"},
 		LeaseExpiresAt: time.Now().Add(10 * time.Second).UnixMilli()}
 	return job
 }
 
 func TestPackFoamRealCapsule(t *testing.T) {
-	if os.Getenv("DTX_TEST_PACK_FOAM_CAPSULE") == "" || os.Getenv("DTX_TEST_PACK_FOAM_FIXTURES") == "" {
+	checkRealFoamCapsule(t, os.Getenv("DTX_TEST_PACK_FOAM_CAPSULE"), os.Getenv("DTX_TEST_PACK_FOAM_FIXTURES"), []foamCapsuleCase{
+		{"empty", "empty", 5, 0}, {"occupied", "occupied", 33, 0}, {"revoked", "occupied", 0, 5},
+	})
+}
+
+func TestPackFoamV2RealCapsule(t *testing.T) {
+	checkRealFoamCapsule(t, os.Getenv("DTX_TEST_PACK_FOAM_V2_CAPSULE"), os.Getenv("DTX_TEST_PACK_FOAM_V2_FIXTURES"), []foamCapsuleCase{
+		{"empty", "empty", 5, 0},
+		{"occupied", "occupied", 9, 0},
+		{"svg", "svg", 5, 0},
+		{"dxf", "dxf", 5, 0},
+		{"legacy-dxf", "legacy-dxf", 5, 0},
+		{"dnp", "dnp", 9, 0},
+		{"revoked-in-capsule", "occupied", 0, 6},
+		{"revoked-before-submit", "occupied", 0, 7},
+	})
+}
+
+type foamCapsuleCase struct {
+	name, fixture     string
+	members, revokeAt int
+}
+
+func checkRealFoamCapsule(t *testing.T, capsule, fixtures string, cases []foamCapsuleCase) {
+	t.Helper()
+	if capsule == "" || fixtures == "" {
 		t.Skip("requires the approved local foam build and disposable fixtures")
 	}
 	if err := probeNativeContainer(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	profile := signTestFoamCapsule(t, os.Getenv("DTX_TEST_PACK_FOAM_CAPSULE"))
-	for _, test := range []struct {
-		name, fixture   string
-		parts, revokeAt int
-	}{{"empty", "empty", 1, 0}, {"occupied", "occupied", 8, 0}, {"revoked", "occupied", 0, 5}} {
+	profile := signTestFoamCapsule(t, capsule)
+	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			data := func(name string) []byte {
-				body, err := os.ReadFile(filepath.Join(os.Getenv("DTX_TEST_PACK_FOAM_FIXTURES"), test.fixture, name))
+				body, err := os.ReadFile(filepath.Join(fixtures, test.fixture, name))
 				if err != nil {
 					t.Fatal(err)
 				}
 				return body
 			}
 			var inputs struct {
-				InsertID string      `json:"insertId"`
-				Source   *foamSource `json:"sourcePin"`
+				InsertID     string                          `json:"insertId"`
+				Source       *foamSource                     `json:"sourcePin"`
+				Dependencies foamWireField[[]foamDependency] `json:"dependencies,omitzero"`
 			}
 			if err := decodePackHTTP(data("fixture.json"), &inputs); err != nil {
 				t.Fatal(err)
@@ -117,6 +142,17 @@ func TestPackFoamRealCapsule(t *testing.T) {
 			}
 			job := newFoamTestClaim(profile, inputs.Source, snapshot)
 			job.InsertID = inputs.InsertID
+			sidecars := map[string][]byte{}
+			if inputs.Dependencies.present {
+				job.ContractVersion, job.SourcePin, job.Dependencies = 2, foamWireField[*foamSource]{}, inputs.Dependencies
+				for i := range job.Dependencies.value {
+					index := strconv.Itoa(i)
+					sidecars["dependency/"+index] = data("dependency-" + index)
+				}
+			}
+			if err := job.validateInputs(job.SnapshotBytes); err != nil {
+				t.Fatal(err)
+			}
 			var renewals, submits atomic.Int32
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Cache-Control", "no-store")
@@ -125,6 +161,11 @@ func TestPackFoamRealCapsule(t *testing.T) {
 					return
 				}
 				if r.URL.Path == "/compute/pack-foam-jobs/claim" {
+					requested := r.Header.Get("X-Pack-Foam-Runtime")
+					if (job.ContractVersion == 2 && requested != profile.ArtifactID) || (job.ContractVersion == 1 && requested != "") {
+						w.WriteHeader(409)
+						return
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"assignment": job})
 					return
 				}
@@ -132,35 +173,47 @@ func TestPackFoamRealCapsule(t *testing.T) {
 					w.WriteHeader(409)
 					return
 				}
-				switch r.URL.Path {
-				case "/compute/pack-foam-jobs/fixture-foam-job/snapshot":
+				path := strings.TrimPrefix(r.URL.Path, "/compute/pack-foam-jobs/"+job.Fence.JobID+"/")
+				switch path {
+				case "snapshot":
 					_, _ = w.Write(snapshot)
-				case "/compute/pack-foam-jobs/fixture-foam-job/occupancy":
+				case "occupancy":
 					_, _ = w.Write(occupancy)
-				case "/compute/pack-foam-jobs/fixture-foam-job/renew":
+				case "renew":
 					if renewals.Add(1) == int32(test.revokeAt) {
 						w.WriteHeader(409)
 						return
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"leaseExpiresAt": min(job.DeadlineAt, time.Now().Add(15*time.Second).UnixMilli())})
-				case "/compute/pack-foam-jobs/fixture-foam-job/result":
+					renewal := map[string]any{"leaseExpiresAt": min(job.DeadlineAt, time.Now().Add(15*time.Second).UnixMilli())}
+					if job.ContractVersion == 2 {
+						renewal["dependencies"] = job.Dependencies.value
+					}
+					_ = json.NewEncoder(w).Encode(renewal)
+				case "result":
 					submits.Add(1)
 					archive, err := io.ReadAll(io.LimitReader(r.Body, packFoamOutputBytes+1))
 					metadata, parseErr := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Pack-Foam-Receipt"))
 					var receipt foamReceipt
-					if err != nil || parseErr != nil || decodePackHTTP(metadata, &receipt) != nil || receipt.Fence != job.Fence || receipt.Revision != job.Revision ||
+					if err != nil || parseErr != nil || decodePackHTTP(metadata, &receipt) != nil ||
+						receipt.validateInputs(job.SnapshotBytes) != nil || !reflect.DeepEqual(receipt.foamIdentity, job.foamIdentity) ||
 						receipt.SHA256 != hashNative(archive) || int64(len(archive)) != receipt.ByteSize || r.ContentLength != receipt.ByteSize || r.Header.Get("Content-Type") != "application/zip" {
 						w.WriteHeader(400)
 						return
 					}
 					opened, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
-					if err != nil || len(opened.File) != test.parts*4+1 {
+					if err != nil || len(opened.File) != test.members {
 						w.WriteHeader(400)
 						return
 					}
 					w.WriteHeader(204)
 				default:
-					w.WriteHeader(404)
+					if raw, ok := sidecars[path]; ok {
+						w.Header().Set("Cache-Control", "no-store, no-transform")
+						w.Header().Set("Content-Type", "application/octet-stream")
+						_, _ = w.Write(raw)
+					} else {
+						w.WriteHeader(404)
+					}
 				}
 			}))
 			defer backend.Close()
@@ -176,7 +229,8 @@ func TestPackFoamRealCapsule(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || renewals.Load() != 6 || submits.Load() != 1 {
+			// V2 adds one capsule check around detached source evaluation.
+			if err != nil || renewals.Load() != int32(5+job.ContractVersion) || submits.Load() != 1 {
 				t.Fatalf("real foam capsule: %v, renewals %d, submits %d", err, renewals.Load(), submits.Load())
 			}
 		})

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/deltatronix/dtx-agent/internal/boundedoutput"
@@ -67,7 +68,11 @@ func runPackFoamContainer(ctx context.Context, runtimeDir, inputDir, outputDir s
 		return receipt, err
 	}
 	responses := bufio.NewScanner(io.LimitReader(stdout, 64<<10))
-	responses.Buffer(make([]byte, 4096), 4096)
+	lineLimit := 4096
+	if job.ContractVersion == 2 {
+		lineLimit = packFoamMetadataBytes
+	}
+	responses.Buffer(make([]byte, 4096), lineLimit)
 	sequence := 0
 	complete := false
 	for responses.Scan() {
@@ -80,7 +85,7 @@ func runPackFoamContainer(ctx context.Context, runtimeDir, inputDir, outputDir s
 		switch header.Type {
 		case "revalidate":
 			var control foamControl
-			if decodePackHTTP(responses.Bytes(), &control) != nil || control.ContractVersion != 1 || control.Action != packFoamAction ||
+			if decodePackHTTP(responses.Bytes(), &control) != nil || control.ContractVersion != job.ContractVersion || control.Action != packFoamAction ||
 				control.Sequence != sequence+1 || control.Sequence > 8 || control.Fence != job.Fence {
 				return receipt, errors.New("Pack foam capsule requested foreign or replayed authority")
 			}
@@ -102,7 +107,8 @@ func runPackFoamContainer(ctx context.Context, runtimeDir, inputDir, outputDir s
 				Type string `json:"type"`
 				foamReceipt
 			}
-			if sequence == 0 || decodePackHTTP(responses.Bytes(), &result) != nil || !reflect.DeepEqual(result.foamIdentity, job.foamIdentity) ||
+			if sequence == 0 || decodePackHTTP(responses.Bytes(), &result) != nil || result.validateInputs(job.SnapshotBytes) != nil ||
+				!reflect.DeepEqual(result.foamIdentity, job.foamIdentity) ||
 				!foamZipName.MatchString(result.Filename) || !packHTTPHash.MatchString(result.SHA256) || result.ByteSize < 22 || result.ByteSize > packFoamOutputBytes {
 				return receipt, errors.New("Pack foam capsule result does not match the live job")
 			}
@@ -149,28 +155,8 @@ func runClaimedPackFoam(ctx context.Context, client packFoamHTTP, profile packFo
 	if err := stagePackFoamRuntime(profile, runtimeDir); err != nil {
 		return err
 	}
-	assignment, err := json.Marshal(claim.foamAssignment)
-	if err != nil {
+	if err := stagePackFoamInputs(ctx, client, claim, inputDir); err != nil {
 		return err
-	}
-	if err := os.WriteFile(filepath.Join(inputDir, "assignment.json"), assignment, 0o444); err != nil {
-		return err
-	}
-	snapshot, err := client.input(ctx, claim.Fence, "snapshot", claim.SnapshotBytes, claim.Revision.ContentHash)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(inputDir, "snapshot.json"), snapshot, 0o444); err != nil {
-		return err
-	}
-	if pin := claim.SourcePin; pin != nil {
-		occupancy, err := client.input(ctx, claim.Fence, "occupancy", pin.Output.ByteSize, pin.Output.ContentHash)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(inputDir, "occupancy.json"), occupancy, 0o444); err != nil {
-			return err
-		}
 	}
 	authorize := func(active context.Context) error {
 		if err := assertApproved(); err != nil {
@@ -197,6 +183,43 @@ func runClaimedPackFoam(ctx context.Context, client packFoamHTTP, profile packFo
 		return err
 	}
 	return client.submit(ctx, receipt, archive)
+}
+
+func stagePackFoamInputs(ctx context.Context, client packFoamHTTP, claim *foamClaim, inputDir string) error {
+	assignment, err := json.Marshal(claim.foamAssignment)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(inputDir, "assignment.json"), assignment, 0o444); err != nil {
+		return err
+	}
+	snapshot, err := client.input(ctx, claim.Fence, "snapshot", claim.SnapshotBytes, claim.Revision.ContentHash)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(inputDir, "snapshot.json"), snapshot, 0o444); err != nil {
+		return err
+	}
+	if pin := claim.SourcePin.value; pin != nil {
+		occupancy, err := client.input(ctx, claim.Fence, "occupancy", pin.Output.ByteSize, pin.Output.ContentHash)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(inputDir, "occupancy.json"), occupancy, 0o444); err != nil {
+			return err
+		}
+	}
+	for i, dep := range claim.Dependencies.value {
+		index := strconv.Itoa(i)
+		data, err := client.input(ctx, claim.Fence, "dependency/"+index, dep.ByteSize, dep.ContentHash)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(inputDir, "dependency-"+index), data, 0o444); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *agent) packFoamLoop() {

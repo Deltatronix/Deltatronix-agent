@@ -739,16 +739,24 @@ accepts a numeric loopback URL for disposable testing. The runtime directory con
 separate release key and both runtime files before handing the capsule saved
 bytes. Without this profile foam stays disabled.
 
-The action uses `pack.fabricate_foam_zip` v1 and the dedicated paired Backend
-lease routes. The Agent launches it in the Linux arm64 cgroup v2 container with
+The action uses `pack.fabricate_foam_zip` and the dedicated paired Backend
+lease routes. The selected signed artifact determines the contract. V1 accepts
+the existing saved Foam inputs. V2 claims send the independently approved runtime
+ID and accept exact saved SVG or DXF bytes, up to one PCB, and up to one Shape.
+The Agent checks the size and SHA-256 of every staged input and verifies that the
+dependency manifest matches at renewal and publication. The snapshot and all
+dependencies together are limited to 32 MiB.
+
+The Agent launches the capsule in the Linux arm64 cgroup v2 container with
 network disabled, read-only inputs, and a private output mount. The guest
 requests current authority over standard I/O. Only the Agent sees the pairing
 token. It checks the resulting ZIP and submits it once to the Backend's private
 artifact owner. Expiry, loss of pairing, or rejected renewal removes the
 container and its scratch files.
 
-The opt-in `TestPackFoamRealCapsule` checks this route with a loopback server and
-disposable signing key when `DTX_TEST_PACK_FOAM_CAPSULE` and
-`DTX_TEST_PACK_FOAM_FIXTURES` point to an exact local capsule and prepared test
-inputs. Use `go test -tags headless -run '^TestPackFoam'`. The qualification uses
-the pinned native base image and its actual cgroup controls.
+The opt-in `TestPackFoamRealCapsule` and `TestPackFoamV2RealCapsule` checks use a
+loopback server and disposable signing key. Set `DTX_TEST_PACK_FOAM_CAPSULE` and
+`DTX_TEST_PACK_FOAM_FIXTURES` for V1, or `DTX_TEST_PACK_FOAM_V2_CAPSULE` and
+`DTX_TEST_PACK_FOAM_V2_FIXTURES` for V2, to the exact local capsule and prepared
+fixtures. Run `go test -tags headless -run '^TestPackFoam'` with the pinned native
+base image and Linux arm64 cgroup v2 controls.
