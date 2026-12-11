@@ -210,10 +210,14 @@ func (d Descriptor) ReviewedPortableWorker() bool {
 	case 1:
 		return d.WorkerHostCommit == PortableWorkerHostCommit
 	case structuredContractVersion:
-		return (d.PackCoreVersion == "0.1.5" && d.WorkerHostCommit == structuredWorkerHostCommit) || d.SupportsStructuredReferences()
+		return d.reviewedStructuredSource()
 	default:
 		return false
 	}
+}
+
+func (d Descriptor) reviewedStructuredSource() bool {
+	return (d.PackCoreVersion == "0.1.5" && d.WorkerHostCommit == structuredWorkerHostCommit) || d.SupportsStructuredReferences()
 }
 
 // SupportsStructuredReferences binds retained staging to a reviewed worker and native package pair.

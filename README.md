@@ -460,11 +460,12 @@ changes in their own forks.
 `go run ./cmd/pack-runtime-release` signs or verifies a **local** `pack-readonly`
 executable descriptor. It shares Shape's canonical Ed25519 signing representation,
 while Pack's descriptor fixes the domain/action (`pack.evaluate_snapshot`), Deno
-2.9.8, Pack core 0.1.0, platform, full worker-host source commit and bounded
+2.9.8, Pack Core version, platform, full worker-host source commit and bounded
 executable size/SHA-256. Its immutable ID covers that entire tuple. No URL, shell
 argument or task scope is accepted in a descriptor.
 
-A release operator supplies their independently reviewed key and selection:
+The default is contract 1 with Pack Core 0.1.0. A release operator supplies
+their independently reviewed key and selection:
 
 ```sh
 go run ./cmd/pack-runtime-release sign \
@@ -476,6 +477,23 @@ go run ./cmd/pack-runtime-release verify \
   --binary ./pack-readonly --descriptor ./descriptor.json --platform darwin-arm64 \
   --key-id <reviewed-key-id> --public-key <reviewed-public-PEM> \
   --artifact-id <independently-reviewed-artifact-id>
+```
+
+For a structured release, add `--contract-version 2` to both commands. For
+signing, also supply `--pack-core-version` and the matching reviewed worker-host
+commit. Each command takes the explicit platform of the reviewed executable,
+which may differ from the operator's host.
+
+```sh
+go run ./cmd/pack-runtime-release sign --contract-version 2 \
+  --binary ./pack-readonly --platform linux-arm64 --pack-core-version 0.1.8 \
+  --worker-host-commit a58661454d5465b884d9c0edcc271abd19e16074 \
+  --key-id <release-key-id> --private-key <PKCS8-Ed25519-PEM> > descriptor-v2.json
+
+go run ./cmd/pack-runtime-release verify --contract-version 2 \
+  --binary ./pack-readonly --descriptor ./descriptor-v2.json --platform linux-arm64 \
+  --key-id <reviewed-key-id> --public-key <reviewed-public-PEM> \
+  --artifact-id <independently-reviewed-v2-artifact-id>
 ```
 
 The sign/verify commands do not generate a production key, install trust, download
@@ -673,7 +691,8 @@ Pack core 0.1.8 with reviewed worker-host commit
 diagnostics.
 The operator supplies the independently approved public key, signer ID, and
 exact `pack-readonly-v2-<SHA256>` artifact ID.
-The existing offline release CLI signs and verifies contract 1.
+Use [offline Pack runtime release review](#offline-pack-runtime-release-review-prerequisite)
+with the explicit contract 2 selection to sign or verify the local executable.
 
 ```sh
 dtx-agent pack-http-fixture --contract-version 2 --policy <independent-policy.json>

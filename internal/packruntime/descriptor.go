@@ -101,11 +101,11 @@ func artifactID(d Descriptor) (string, error) {
 	return artifactIDPrefix(d.SchemaVersion) + hex.EncodeToString(h[:]), nil
 }
 func validate(d Descriptor, version int) error {
-	supportedCore := d.PackCoreVersion == "0.1.0"
+	reviewedSource := d.PackCoreVersion == "0.1.0"
 	if version == structuredContractVersion {
-		supportedCore = d.PackCoreVersion == "0.1.5" || d.SupportsStructuredReferences()
+		reviewedSource = d.reviewedStructuredSource()
 	}
-	if d.SchemaVersion != version || d.Domain != "pack" || d.Action != packEvaluationAction || d.DenoVersion != "2.9.8" || !supportedCore || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
+	if d.SchemaVersion != version || d.Domain != "pack" || d.Action != packEvaluationAction || d.DenoVersion != "2.9.8" || !reviewedSource || !commit.MatchString(d.WorkerHostCommit) || d.Executable.Name != "pack-readonly" || !sha.MatchString(d.Executable.SHA256) || d.Executable.Size <= 0 || d.Executable.Size > MaxExecutableBytes {
 		return errors.New("unsupported Pack release descriptor")
 	}
 	switch d.Platform {
@@ -123,6 +123,16 @@ func validate(d Descriptor, version int) error {
 // Build signs exact binary identity and the reviewed source/version tuple. A signer is
 // responsible for reproducing those bytes; this function does not claim to inspect a binary.
 func Build(binary io.Reader, platform, workerHostCommit, keyID string, key ed25519.PrivateKey) (Descriptor, error) {
+	return buildRelease(binary, platform, workerHostCommit, "0.1.0", keyID, key, 1)
+}
+
+// BuildStructuredRelease signs exact executable bytes for a reviewed contract 2 tuple.
+// The target platform is independent of the platform running the signing tool.
+func BuildStructuredRelease(binary io.Reader, platform, workerHostCommit, packCoreVersion, keyID string, key ed25519.PrivateKey) (Descriptor, error) {
+	return buildRelease(binary, platform, workerHostCommit, packCoreVersion, keyID, key, structuredContractVersion)
+}
+
+func buildRelease(binary io.Reader, platform, workerHostCommit, packCoreVersion, keyID string, key ed25519.PrivateKey, version int) (Descriptor, error) {
 	if !keyName.MatchString(keyID) || len(key) != ed25519.PrivateKeySize {
 		return Descriptor{}, errors.New("invalid Pack release signing key")
 	}
@@ -130,12 +140,12 @@ func Build(binary io.Reader, platform, workerHostCommit, keyID string, key ed255
 	if err != nil {
 		return Descriptor{}, err
 	}
-	d := Descriptor{SchemaVersion: 1, Domain: "pack", Action: packEvaluationAction, Platform: platform, DenoVersion: "2.9.8", PackCoreVersion: "0.1.0", WorkerHostCommit: workerHostCommit, Executable: file}
+	d := Descriptor{SchemaVersion: version, Domain: "pack", Action: packEvaluationAction, Platform: platform, DenoVersion: "2.9.8", PackCoreVersion: packCoreVersion, WorkerHostCommit: workerHostCommit, Executable: file}
 	d.ArtifactID, err = artifactID(d)
 	if err != nil {
 		return Descriptor{}, err
 	}
-	if err := validate(d, 1); err != nil {
+	if err := validate(d, version); err != nil {
 		return Descriptor{}, err
 	}
 	m, err := unsigned(d)
