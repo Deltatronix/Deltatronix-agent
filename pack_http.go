@@ -76,15 +76,19 @@ func validatePackHTTPPolicy(data []byte, selection *packRunnerSelection) (packHT
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
 		return policy, errors.New("Pack fixture policy requires explicit saved version")
 	}
+	return policy, validatePackHTTPPins(policy, selection)
+}
+
+func validatePackHTTPPins(policy packHTTPPolicy, selection *packRunnerSelection) error {
 	for _, id := range []string{policy.JobID, policy.Input.UserID, policy.Input.ProjectID, policy.Input.PackID, policy.Input.SnapshotID} {
 		if !packHTTPID.MatchString(id) {
-			return policy, errors.New("invalid Pack fixture identity")
+			return errors.New("invalid Pack fixture identity")
 		}
 	}
 	if policy.Attempt < 1 || policy.Attempt > 9007199254740991 || policy.Input.Version < 0 || policy.Input.Version > 9007199254740991 || policy.Input.ByteSize <= 0 || policy.Input.ByteSize > 16<<20 || !packHTTPHash.MatchString(policy.Input.ContentHash) || !slices.Contains(selection.registration.ProjectIDs, policy.Input.ProjectID) || !selection.verified.ReviewedPortableWorker() {
-		return policy, errors.New("Pack fixture policy or reviewed runtime unavailable")
+		return errors.New("Pack fixture policy or reviewed runtime unavailable")
 	}
-	return policy, nil
+	return nil
 }
 func packHTTPAssignment(data []byte, policy packHTTPPolicy, cfg Config, selection *packRunnerSelection, previous *packruntime.EvaluationFence) (packruntime.EvaluationAssignment, packruntime.AssignmentApproval, error) {
 	var assignment packruntime.EvaluationAssignment
@@ -170,7 +174,7 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	return bytes, nil
 }
 
-func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err error) {
+func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) error {
 	// Requiring an explicit profile prevents this experimental command from
 	// accidentally claiming work with the user's ordinary desktop credentials.
 	if os.Getenv("DTX_AGENT_CONFIG_DIR") == "" {
@@ -204,18 +208,28 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) (err 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	control := newPairedPackHTTP(base, cfg.AgentToken, selection.verified.SchemaVersion)
+	defer control.client.CloseIdleConnections()
+	return control.runJob(ctx, cfg, selection, policy, out)
+}
+
+func newPairedPackHTTP(base, token string, version int) pairedPackHTTP {
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil, DisableCompression: true}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("Pack HTTP fixture refuses redirects")
 	}}
-	defer client.CloseIdleConnections()
-	path := "/compute/pack-jobs/"
-	structured := selection.verified.SchemaVersion == structuredPackVersion
-	if structured {
-		path += "v2/"
+	path := "/compute/pack-jobs"
+	if version == structuredPackVersion {
+		path += "/v2"
 	}
-	control := pairedPackHTTP{client: client, endpoint: base + path + policy.JobID, token: cfg.AgentToken, input: policy.Input}
+	return pairedPackHTTP{client: client, endpoint: base + path, token: token}
+}
+
+func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection *packRunnerSelection, policy packHTTPPolicy, out io.Writer) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	structured := selection.verified.SchemaVersion == structuredPackVersion
+	control.endpoint += "/" + policy.JobID
+	control.input = policy.Input
 	claimed, err := control.request(ctx, http.MethodPost, "/claim", "", nil, 200, packHTTPMetadataBytes)
 	if err != nil {
 		return err

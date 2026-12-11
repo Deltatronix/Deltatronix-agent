@@ -55,34 +55,45 @@ func loadPackRunner(cfg Config) (*packRunnerSelection, error) {
 }
 
 func loadPackRunnerProfile(cfg Config, version int) (*packRunnerSelection, error) {
-	name, verify := "pack-runner.json", packruntime.Verify
+	name := "pack-runner.json"
 	switch version {
 	case 1:
 	case structuredPackVersion:
-		name, verify = "pack-runner-v2.json", packruntime.VerifyStructuredRelease
+		name = "pack-runner-v2.json"
 	default:
 		return nil, errors.New("unsupported Pack runner contract version")
 	}
+	var approved packRunnerConfig
+	if err := readPackRunnerApproval(name, &approved); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return verifyPackRunnerApproval(cfg, approved, version)
+}
+
+func readPackRunnerApproval(name string, out any) error {
 	dir, err := agentConfigDir()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	data, err := packruntime.ReadRegularFile(filepath.Join(dir, name), 64<<10)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var approved packRunnerConfig
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&approved); err != nil {
-		return nil, err
+	if err := decoder.Decode(out); err != nil {
+		return err
 	}
 	if decoder.Decode(new(any)) != io.EOF {
-		return nil, errors.New("invalid Pack runner config")
+		return errors.New("invalid Pack runner config")
 	}
+	return nil
+}
+
+func verifyPackRunnerApproval(cfg Config, approved packRunnerConfig, version int) (*packRunnerSelection, error) {
 	if approved.APIURL != cfg.APIURL || approved.AgentID != cfg.AgentID || cfg.AgentID == "" || len(approved.ProjectIDs) < 1 || len(approved.ProjectIDs) > 16 {
 		return nil, errors.New("Pack runner pairing or project scope unavailable")
 	}
@@ -112,6 +123,10 @@ func loadPackRunnerProfile(cfg Config, version int) (*packRunnerSelection, error
 	}
 	defer binary.Close()
 	trust := packruntime.Trust{KeyID: approved.KeyID, PublicKeyPEM: string(key), ArtifactID: approved.ArtifactID, Platform: runtime.GOOS + "-" + runtime.GOARCH}
+	verify := packruntime.Verify
+	if version == structuredPackVersion {
+		verify = packruntime.VerifyStructuredRelease
+	}
 	verified, err := verify(descriptor, binary, trust)
 	if err != nil {
 		return nil, err
