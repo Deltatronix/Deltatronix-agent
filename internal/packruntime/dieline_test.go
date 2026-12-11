@@ -53,17 +53,21 @@ func TestDielineManifestUsesExistingAndCombinedByteCaps(t *testing.T) {
 
 func TestDielineWorkerQualificationKeepsPriorReleaseTuples(t *testing.T) {
 	for _, tc := range []struct {
-		core, commit         string
-		references, dielines bool
+		core, commit                   string
+		portable, references, dielines bool
 	}{
-		{"0.1.5", structuredWorkerHostCommit, false, false},
-		{"0.1.6", StructuredRetainedWorkerHostCommit, true, false},
-		{"0.1.6", StructuredDielineWorkerHostCommit, true, true},
-		{"0.1.5", StructuredDielineWorkerHostCommit, false, false},
-		{"0.1.6", strings.Repeat("a", 40), false, false},
+		{"0.1.5", structuredWorkerHostCommit, true, false, false},
+		{"0.1.6", StructuredRetainedWorkerHostCommit, true, true, false},
+		{"0.1.6", StructuredDielineWorkerHostCommit, true, true, true},
+		{"0.1.5", StructuredDielineWorkerHostCommit, false, false, false},
+		{"0.1.6", strings.Repeat("a", 40), false, false, false},
+		{"0.1.8", "a58661454d5465b884d9c0edcc271abd19e16074", true, true, true},
+		{"0.1.7", "a58661454d5465b884d9c0edcc271abd19e16074", false, false, false},
+		{"0.1.6", "a58661454d5465b884d9c0edcc271abd19e16074", false, false, false},
+		{"0.1.8", StructuredDielineWorkerHostCommit, false, false, false},
 	} {
-		d := Descriptor{SchemaVersion: 2, PackCoreVersion: tc.core, WorkerHostCommit: tc.commit}
-		if d.SupportsStructuredReferences() != tc.references || d.SupportsStructuredDieline() != tc.dielines {
+		d := Descriptor{SchemaVersion: 2, PackCoreVersion: tc.core, WorkerHostCommit: tc.commit, Platform: runtime.GOOS + "-" + runtime.GOARCH}
+		if d.ReviewedPortableWorker() != tc.portable || d.SupportsStructuredReferences() != tc.references || d.SupportsStructuredDieline() != tc.dielines {
 			t.Fatal("reviewed worker has the wrong scope", tc)
 		}
 	}

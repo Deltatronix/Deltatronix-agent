@@ -664,11 +664,13 @@ Contract 1 uses the existing approval and `/compute/pack-jobs/{jobId}` route.
 For contract 2, put a separate `pack-runner-v2.json` in the same isolated
 profile. Use the same approval fields and a signed V2 descriptor for Deno 2.9.8
 and the current host platform. Pack core 0.1.5 uses reviewed worker-host commit
-`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6` for asset-free evaluation. Retained
-reference clearance requires Pack core 0.1.6 and reviewed worker-host commit
-`95afac14d53f5389f7304e247c682a04aabe823d`. Saved SVG/DXF evaluation also supports
-retained references and uses the authoritative Pack core 0.1.6 entry with
-reviewed worker-host commit `aaf3d8d925cdf8c7197ae3ed9a62d1a6d34f34ab`.
+`6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6` for asset-free evaluation. Pack core
+0.1.6 with reviewed worker-host commit `95afac14d53f5389f7304e247c682a04aabe823d`
+supports retained reference clearance. The reviewed 0.1.6 tuple with
+`aaf3d8d925cdf8c7197ae3ed9a62d1a6d34f34ab` also supports saved SVG/DXF evaluation.
+Pack core 0.1.8 with reviewed worker-host commit
+`a58661454d5465b884d9c0edcc271abd19e16074` supports both and adds artwork finish
+diagnostics.
 The operator supplies the independently approved public key, signer ID, and
 exact `pack-readonly-v2-<SHA256>` artifact ID.
 The existing offline release CLI signs and verifies contract 1.
