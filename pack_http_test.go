@@ -251,3 +251,46 @@ func TestPackHTTPRawInputProofWithInjectedTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestPackHTTPDielineRouteRequiresRawLeasedBytes(t *testing.T) {
+	raw := []byte(`<svg width="40" height="20"/>`)
+	pin := packruntime.DielinePin{AssetID: "legacy-drawing", ByteSize: int64(len(raw)), ContentHash: digestPackHTTPTestBytes(raw)}
+	for _, tc := range []struct {
+		name, media, cache, coding string
+		status                     int
+		length                     int64
+		body                       []byte
+		accept                     bool
+	}{
+		{"raw", "application/octet-stream", "no-store, no-transform", "", 200, pin.ByteSize, raw, true},
+		{"wrong media", "image/svg+xml", "no-store, no-transform", "", 200, pin.ByteSize, raw, false},
+		{"transformable", "application/octet-stream", "no-store", "", 200, pin.ByteSize, raw, false},
+		{"encoded", "application/octet-stream", "no-store, no-transform", "gzip", 200, -1, raw, false},
+		{"length", "application/octet-stream", "no-store, no-transform", "", 200, pin.ByteSize + 1, raw, false},
+		{"substitution", "application/octet-stream", "no-store, no-transform", "", 200, -1, bytes.Repeat([]byte{'x'}, len(raw)), false},
+		{"lease refused", "application/octet-stream", "no-store, no-transform", "", 409, -1, raw, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := defaultAPI + "/compute/pack-jobs/v2/job-a"
+			body := &packHTTPCountedBody{reader: bytes.NewReader(tc.body)}
+			calls := 0
+			control := pairedPackHTTP{endpoint: endpoint, token: "isolated-pairing", client: &http.Client{Transport: packHTTPRoundTrip(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodGet || req.URL.String() != endpoint+"/dieline" ||
+					req.Header.Get("Authorization") != "Bearer isolated-pairing" ||
+					req.Header.Get("X-Pack-Lease") != "current-lease" || req.Header.Get("Accept-Encoding") != "identity" {
+					t.Fatal("dieline request left the fixed paired lease route")
+				}
+				header := http.Header{"Content-Type": {tc.media}, "Cache-Control": {tc.cache}, "Content-Encoding": {tc.coding}}
+				return &http.Response{StatusCode: tc.status, ContentLength: tc.length, Header: header, Body: body}, nil
+			})}}
+			data, err := control.request(context.Background(), http.MethodGet, "/dieline", "current-lease", nil, http.StatusOK, pin.ByteSize)
+			if err == nil {
+				err = pin.ValidateBytes(data)
+			}
+			if (err == nil) != tc.accept || calls != 1 || body.read > len(raw)+1 {
+				t.Fatal("unexpected leased dieline handling", err, calls, body.read)
+			}
+		})
+	}
+}

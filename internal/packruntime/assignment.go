@@ -34,9 +34,13 @@ type EvaluationInput struct {
 	ContentHash string         `json:"contentHash"`
 	ByteSize    int64          `json:"byteSize"`
 	References  []ReferencePin `json:"references,omitempty"`
+	Dieline     *DielinePin    `json:"dieline,omitempty"`
 }
 
 func (i EvaluationInput) Equal(other EvaluationInput) bool {
+	if i.Dieline != other.Dieline && (i.Dieline == nil || other.Dieline == nil || *i.Dieline != *other.Dieline) {
+		return false
+	}
 	return i.UserID == other.UserID && i.ProjectID == other.ProjectID && i.PackID == other.PackID &&
 		i.Version == other.Version && i.SnapshotID == other.SnapshotID && i.ContentHash == other.ContentHash &&
 		i.ByteSize == other.ByteSize && (i.References == nil) == (other.References == nil) && slices.Equal(i.References, other.References)
@@ -81,10 +85,10 @@ func validateApprovedAssignment(caller Principal, approved AssignmentApproval, t
 	if caller.Kind != "user" || caller.ID != i.UserID || f.Attempt < 1 || f.Attempt > maxSafeInteger || f.ExpiresAt <= 0 || f.ExpiresAt > maxSafeInteger || i.Version < 0 || i.Version > maxSafeInteger || i.ByteSize <= 0 || i.ByteSize > fixtureSnapshotBytes || !sha.MatchString(i.ContentHash) || f.RuntimeID != trust.ArtifactID || !validRuntimeID(f.RuntimeID, version) {
 		return errors.New("invalid approved assignment scope/runtime")
 	}
-	if version != structuredContractVersion && i.References != nil {
-		return errors.New("Pack contract 1 refuses reference manifests")
+	if version != structuredContractVersion && (i.References != nil || i.Dieline != nil) {
+		return errors.New("Pack contract 1 refuses sidecar manifests")
 	}
-	return i.ValidateReferences()
+	return i.ValidateSidecars()
 }
 
 func validateAssignmentMetadata(data []byte, caller Principal, approved AssignmentApproval, trust Trust, version int) (EvaluationAssignment, error) {
@@ -97,13 +101,14 @@ func validateAssignmentMetadata(data []byte, caller Principal, approved Assignme
 		Input struct {
 			Version    *int64          `json:"version"`
 			References json.RawMessage `json:"references"`
+			Dieline    json.RawMessage `json:"dieline"`
 		} `json:"input"`
 	}
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
 		return assignment, errors.New("assignment requires explicit saved version")
 	}
-	if version != structuredContractVersion && shape.Input.References != nil {
-		return assignment, errors.New("Pack contract 1 refuses reference manifests")
+	if version != structuredContractVersion && (shape.Input.References != nil || shape.Input.Dieline != nil) {
+		return assignment, errors.New("Pack contract 1 refuses sidecar manifests")
 	}
 	if err := validateApprovedAssignment(caller, approved, trust, version); err != nil {
 		return assignment, err

@@ -24,6 +24,8 @@ import (
 const PortableWorkerHostCommit = "29d7f3cf0a57dd825e499760b6d36adb4842d249"
 const structuredWorkerHostCommit = "6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6"
 const StructuredRetainedWorkerHostCommit = "95afac14d53f5389f7304e247c682a04aabe823d"
+const StructuredDielineWorkerHostCommit = "aaf3d8d925cdf8c7197ae3ed9a62d1a6d34f34ab"
+const structuredDielineFile = "dieline.bin"
 const fixtureWall = 5 * time.Second
 const fixtureMetadataBytes = 64 << 10
 const fixtureSnapshotBytes = 16 << 20
@@ -215,8 +217,14 @@ func (d Descriptor) ReviewedPortableWorker() bool {
 
 // SupportsStructuredReferences binds retained staging to a reviewed worker and native package pair.
 func (d Descriptor) SupportsStructuredReferences() bool {
+	return (d.SchemaVersion == structuredContractVersion && d.PackCoreVersion == "0.1.6" &&
+		d.WorkerHostCommit == StructuredRetainedWorkerHostCommit) || d.SupportsStructuredDieline()
+}
+
+// SupportsStructuredDieline checks the separately reviewed imported-dieline worker tuple.
+func (d Descriptor) SupportsStructuredDieline() bool {
 	return d.SchemaVersion == structuredContractVersion && d.PackCoreVersion == "0.1.6" &&
-		d.WorkerHostCommit == StructuredRetainedWorkerHostCommit
+		d.WorkerHostCommit == StructuredDielineWorkerHostCommit
 }
 
 func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string, trust Trust, files map[string][]byte, references map[int64][]byte, version int, arg string) (result []byte, err error) {
@@ -262,6 +270,9 @@ func runVerifiedPackWorker(ctx context.Context, descriptor []byte, binary string
 	}
 	if len(references) != 0 && !d.SupportsStructuredReferences() {
 		return nil, errors.New("Pack worker release does not support retained references")
+	}
+	if _, hasDieline := files[structuredDielineFile]; hasDieline && !d.SupportsStructuredDieline() {
+		return nil, errors.New("Pack worker release does not support imported dielines")
 	}
 	if err := os.Chmod(executable, 0500); err != nil {
 		return nil, err

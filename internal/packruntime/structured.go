@@ -30,7 +30,7 @@ func DecodeStructuredJobAdmission(data []byte) (StructuredJobAdmission, error) {
 	if len(data) > fixtureMetadataBytes || decodePackJSON(data, &admission, structuredContractVersion) != nil {
 		return StructuredJobAdmission{}, errors.New("invalid structured Pack job admission")
 	}
-	if err := admission.Input.ValidateReferences(); err != nil {
+	if err := admission.Input.ValidateSidecars(); err != nil {
 		return StructuredJobAdmission{}, err
 	}
 	return admission, nil
@@ -42,8 +42,8 @@ type structuredIssue struct {
 }
 
 // RunStructuredAssignment executes one signed portable worker against the admitted
-// snapshot and the verified reference bytes in manifest order.
-func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary string, assignment, snapshot []byte, references [][]byte, caller Principal, approved AssignmentApproval, trust Trust) (json.RawMessage, error) {
+// snapshot, optional imported dieline, and the verified reference bytes in manifest order.
+func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary string, assignment, snapshot, dieline []byte, references [][]byte, caller Principal, approved AssignmentApproval, trust Trust) (json.RawMessage, error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil, errors.New("fixture process supervision currently requires macOS or Linux")
 	}
@@ -59,6 +59,15 @@ func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary stri
 	}
 	if err := ValidateSnapshotBytes(snapshot, approved.Input); err != nil {
 		return nil, err
+	}
+	files := map[string][]byte{"assignment.json": assignment, "snapshot.json": snapshot}
+	if pin := approved.Input.Dieline; pin != nil {
+		if err := pin.ValidateBytes(dieline); err != nil {
+			return nil, err
+		}
+		files[structuredDielineFile] = dieline
+	} else if len(dieline) != 0 {
+		return nil, errors.New("assignment dieline bytes lack an approved pin")
 	}
 	if len(references) != len(approved.Input.References) {
 		return nil, errors.New("assignment reference bytes do not match the manifest")
@@ -81,7 +90,6 @@ func RunStructuredAssignment(ctx context.Context, descriptor []byte, binary stri
 	if err != nil {
 		return nil, err
 	}
-	files := map[string][]byte{"assignment.json": assignment, "snapshot.json": snapshot}
 	data, err := runVerifiedPackWorker(ctx, descriptor, binary, trust, files, retained, structuredContractVersion, "--authority="+string(authority))
 	if err != nil {
 		return nil, err

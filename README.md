@@ -664,8 +664,11 @@ profile. Use the same approval fields and a signed V2 descriptor for Deno 2.9.8
 and the current host platform. Pack core 0.1.5 uses reviewed worker-host commit
 `6ddf7fdf3bfd71b701e7db2088d82e2c0bc089a6` for asset-free evaluation. Retained
 reference clearance requires Pack core 0.1.6 and reviewed worker-host commit
-`95afac14d53f5389f7304e247c682a04aabe823d`. The operator supplies the independently
-approved public key, signer ID, and exact `pack-readonly-v2-<SHA256>` artifact ID.
+`95afac14d53f5389f7304e247c682a04aabe823d`. Saved SVG/DXF evaluation also supports
+retained references and uses the authoritative Pack core 0.1.6 entry with
+reviewed worker-host commit `aaf3d8d925cdf8c7197ae3ed9a62d1a6d34f34ab`.
+The operator supplies the independently approved public key, signer ID, and
+exact `pack-readonly-v2-<SHA256>` artifact ID.
 The existing offline release CLI signs and verifies contract 1.
 
 ```sh
@@ -681,6 +684,11 @@ fetches each exact reference through the paired lease before renewal, with
 limits of 8 MiB per reference and 16 MiB total. It stages the verified bytes
 in the worker's private job directory. A measured row must match a declared
 operation and a solved, calibrated cavity.
+
+For a saved SVG or DXF import, `input.dieline` binds the saved asset ID,
+SHA-256 and exact byte count. The Companion fetches the dieline under the same
+lease and stages it as `job/dieline.bin`. The dieline limit is 10 MiB and the
+snapshot plus all sidecars are limited to 32 MiB.
 
 The paired WebSocket continues to use the contract 1 advertisement. The
 explicit command processes one known job under its approved lease.

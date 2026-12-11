@@ -26,7 +26,7 @@ func TestReferenceManifestBoundsAndExactBytes(t *testing.T) {
 		"total cap":   {full1, full2, referencePinFixture(8, raw)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := (EvaluationInput{References: input}).ValidateReferences(); err == nil {
+			if err := (EvaluationInput{References: input}).ValidateSidecars(); err == nil {
 				t.Fatal("invalid reference budget or membership accepted")
 			}
 		})
@@ -41,12 +41,12 @@ func TestReferenceManifestBoundsAndExactBytes(t *testing.T) {
 	} {
 		pin := first
 		change(&pin)
-		if err := (EvaluationInput{References: []ReferencePin{pin}}).ValidateReferences(); err == nil {
+		if err := (EvaluationInput{References: []ReferencePin{pin}}).ValidateSidecars(); err == nil {
 			t.Fatal("invalid retained pin accepted")
 		}
 	}
 	for _, input := range [][]ReferencePin{nil, {first, second}, {full1, full2}} {
-		if err := (EvaluationInput{References: input}).ValidateReferences(); err != nil {
+		if err := (EvaluationInput{References: input}).ValidateSidecars(); err != nil {
 			t.Fatal(err)
 		}
 	}

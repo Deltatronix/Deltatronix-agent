@@ -74,6 +74,7 @@ func validatePackHTTPPolicy(data []byte, selection *packRunnerSelection) (packHT
 		Input struct {
 			Version    *int64          `json:"version"`
 			References json.RawMessage `json:"references"`
+			Dieline    json.RawMessage `json:"dieline"`
 		} `json:"input"`
 	}
 	if json.Unmarshal(data, &shape) != nil || shape.Input.Version == nil {
@@ -81,6 +82,9 @@ func validatePackHTTPPolicy(data []byte, selection *packRunnerSelection) (packHT
 	}
 	if shape.Input.References != nil && (selection.verified.SchemaVersion != structuredPackVersion || len(policy.Input.References) == 0) {
 		return policy, errors.New("Pack fixture policy has an unsupported reference manifest")
+	}
+	if shape.Input.Dieline != nil && (selection.verified.SchemaVersion != structuredPackVersion || policy.Input.Dieline == nil) {
+		return policy, errors.New("Pack fixture policy has an unsupported dieline manifest")
 	}
 	return policy, validatePackHTTPPins(policy, selection)
 }
@@ -97,7 +101,10 @@ func validatePackHTTPPins(policy packHTTPPolicy, selection *packRunnerSelection)
 	if len(policy.Input.References) != 0 && !selection.verified.SupportsStructuredReferences() {
 		return errors.New("Pack worker release does not support retained references")
 	}
-	return policy.Input.ValidateReferences()
+	if policy.Input.Dieline != nil && !selection.verified.SupportsStructuredDieline() {
+		return errors.New("Pack worker release does not support imported dielines")
+	}
+	return policy.Input.ValidateSidecars()
 }
 func packHTTPAssignment(data []byte, policy packHTTPPolicy, cfg Config, selection *packRunnerSelection, previous *packruntime.EvaluationFence) (packruntime.EvaluationAssignment, packruntime.AssignmentApproval, error) {
 	var assignment packruntime.EvaluationAssignment
@@ -141,8 +148,14 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+control.token)
-	reference := strings.HasPrefix(path, "/references/")
-	if path == "/input" || reference {
+	sidecarType := ""
+	switch {
+	case strings.HasPrefix(path, "/references/"):
+		sidecarType = "application/json"
+	case path == "/dieline":
+		sidecarType = "application/octet-stream"
+	}
+	if path == "/input" || sidecarType != "" {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 	if lease != "" {
@@ -182,13 +195,13 @@ func (control *pairedPackHTTP) request(ctx context.Context, method, path, lease 
 	if path == "/input" && response.ContentLength >= 0 && response.ContentLength != control.input.ByteSize {
 		return nil, errors.New("Pack fixture input length differs")
 	}
-	if reference {
+	if sidecarType != "" {
 		mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-		if !noTransform || err != nil || mediaType != "application/json" {
-			return nil, errors.New("Pack reference response requires JSON without transformation")
+		if !noTransform || err != nil || mediaType != sidecarType {
+			return nil, errors.New("Pack sidecar response media type or transformation is invalid")
 		}
 		if response.ContentLength >= 0 && response.ContentLength != limit {
-			return nil, errors.New("Pack fixture reference length differs")
+			return nil, errors.New("Pack sidecar response length differs")
 		}
 	}
 	bytes, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
@@ -274,7 +287,7 @@ func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection 
 		return err
 	}
 	transferCtx := ctx
-	if len(policy.Input.References) != 0 {
+	if len(policy.Input.References) != 0 || policy.Input.Dieline != nil {
 		var stop context.CancelFunc
 		transferCtx, stop = context.WithDeadline(ctx, time.UnixMilli(assignment.Fence.ExpiresAt))
 		defer stop()
@@ -295,6 +308,16 @@ func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection 
 		}
 		references = append(references, data)
 	}
+	var dieline []byte
+	if pin := policy.Input.Dieline; pin != nil {
+		dieline, err = control.request(transferCtx, http.MethodGet, "/dieline", assignment.Fence.LeaseID, nil, 200, pin.ByteSize)
+		if err != nil {
+			return err
+		}
+		if err := pin.ValidateBytes(dieline); err != nil {
+			return err
+		}
+	}
 	renewed, err := control.request(transferCtx, http.MethodPost, "/renew", assignment.Fence.LeaseID, nil, 200, packHTTPMetadataBytes)
 	if err != nil {
 		return err
@@ -309,7 +332,7 @@ func (control pairedPackHTTP) runJob(ctx context.Context, cfg Config, selection 
 		var stop context.CancelFunc
 		ctx, stop = context.WithDeadline(ctx, time.UnixMilli(current.Fence.ExpiresAt))
 		defer stop()
-		result, err = packruntime.RunStructuredAssignment(ctx, selection.descriptor, selection.binary, renewed, snapshot, references, caller, approval, selection.trust)
+		result, err = packruntime.RunStructuredAssignment(ctx, selection.descriptor, selection.binary, renewed, snapshot, dieline, references, caller, approval, selection.trust)
 	} else {
 		directory, createErr := os.MkdirTemp("", "dtx-pack-http-fixture-")
 		if createErr != nil {
