@@ -28,8 +28,7 @@ type pairedChatFixture struct {
 func connectPairedChat(t *testing.T, ctx context.Context, base, model string, contextTokens int) pairedChatFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(ctx)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateUserConfig(t)
 	previousBase := llmBase
 	llmBase = base
 	t.Cleanup(func() {

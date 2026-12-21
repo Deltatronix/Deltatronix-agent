@@ -165,8 +165,7 @@ func TestParseLLMSettings(t *testing.T) {
 }
 
 func TestWriteLLMSettingsRoundTrip(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateUserConfig(t)
 
 	want := LLMSettings{
 		BackendURL: "http://localhost:1234/v1",
@@ -203,10 +202,7 @@ func TestWriteLLMSettingsRoundTrip(t *testing.T) {
 }
 
 func TestLoadLLMSettingsCreatesAndReads(t *testing.T) {
-	// Redirect the config dir so we don't touch the real one (both vars cover
-	// darwin, which uses HOME, and linux, which uses XDG_CONFIG_HOME).
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateUserConfig(t)
 
 	// First run: file missing → writes default, returns the Ollama default.
 	if got := loadLLMSettings(); got.BackendURL != "http://localhost:11434/v1" {
@@ -265,8 +261,7 @@ func TestToOllamaImagePassthrough(t *testing.T) {
 }
 
 func TestChatSettingsRejectInvalidSelectionBeforeOverwriting(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateUserConfig(t)
 	selected := LLMSettings{BackendURL: "http://127.0.0.1:11434/v1", ChatModel: "fixture-chat:7b", ChatContextTokens: 8192}
 	if err := writeLLMSettings(selected); err != nil {
 		t.Fatal(err)

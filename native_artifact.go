@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -95,7 +96,9 @@ func unpackNativeArchive(data []byte, dest string) error {
 			return err
 		}
 		name := strings.TrimPrefix(h.Name, "./")
-		if name == "" || filepath.IsAbs(name) || strings.Contains(name, "\\") || filepath.Clean(name) != name || strings.HasPrefix(name, "../") {
+		// Tar names use slashes on every host. Check their canonical form before
+		// converting to a local path, which must remain within the destination.
+		if name == "" || path.Clean(name) != name || strings.Contains(name, "\\") || !filepath.IsLocal(name) {
 			return errors.New("unsafe native archive path")
 		}
 		if h.Typeflag == tar.TypeDir && name != nativeTextFont && name != nativeTextFontLicense {
