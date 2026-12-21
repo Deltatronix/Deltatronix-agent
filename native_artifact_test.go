@@ -7,9 +7,39 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func assertNativeArchiveDataFile(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("%s is not regular: %v", path, info.Mode())
+	}
+	if runtime.GOOS != "windows" {
+		if info.Mode().Perm() != 0644 {
+			t.Fatalf("%s permissions: %v", path, info.Mode())
+		}
+		return
+	}
+	// Windows reports the read-only attribute through Go's permission bits;
+	// POSIX execute bits and 0644 do not describe Windows ACLs.
+	if info.Mode().Perm()&0200 == 0 {
+		t.Fatalf("%s is read-only: %v", path, info.Mode())
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("%s is not writable: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func nativeArchiveFixture(t *testing.T, headers ...tar.Header) []byte {
 	t.Helper()
@@ -64,10 +94,7 @@ func TestNativeArchiveOptionalSolverWasm(t *testing.T) {
 			if err != nil || string(data) != "aaa" {
 				t.Fatalf("solver bytes changed: %q, %v", data, err)
 			}
-			info, err := os.Stat(filepath.Join(dest, "planegcs.wasm"))
-			if err != nil || info.Mode().Perm() != 0644 {
-				t.Fatalf("solver permissions: %v, %v", info, err)
-			}
+			assertNativeArchiveDataFile(t, filepath.Join(dest, "planegcs.wasm"))
 		})
 	}
 }
@@ -138,13 +165,48 @@ func TestNativeArchiveOptionalTextFontPair(t *testing.T) {
 					if err != nil || string(data) != strings.Repeat("a", 5+index) {
 						t.Fatalf("%s bytes changed: %q, %v", member, data, err)
 					}
-					info, err := os.Stat(path)
-					if err != nil || info.Mode().Perm() != 0644 {
-						t.Fatalf("%s permissions: %v, %v", member, info, err)
-					}
+					assertNativeArchiveDataFile(t, path)
 				}
 			})
 		}
+	}
+}
+
+func TestNativeArchiveCanonicalLicensePaths(t *testing.T) {
+	for _, prefix := range []string{"", "./"} {
+		t.Run(fmt.Sprintf("prefix=%q", prefix), func(t *testing.T) {
+			headers := []tar.Header{}
+			for _, name := range []string{"shape-native", "replicad_single.wasm", nativeTextFont, nativeTextFontLicense, "LICENSES/nested/legacy.txt"} {
+				headers = append(headers, tar.Header{Name: prefix + name, Typeflag: tar.TypeReg, Size: 3})
+			}
+			dest := t.TempDir()
+			if err := unpackNativeArchive(nativeArchiveFixture(t, headers...), dest); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{nativeTextFontLicense, "LICENSES/nested/legacy.txt"} {
+				local := filepath.Join(dest, filepath.FromSlash(name))
+				data, err := os.ReadFile(local)
+				if err != nil || string(data) != "aaa" {
+					t.Fatalf("%s bytes changed: %q, %v", name, data, err)
+				}
+				assertNativeArchiveDataFile(t, local)
+			}
+		})
+	}
+}
+
+func TestNativeArchiveRejectsNoncanonicalDirectories(t *testing.T) {
+	names := []string{"..", "../escape", "/escape", "LICENSES/..", "LICENSES//nested", "LICENSES/./nested", `LICENSES\nested`}
+	if runtime.GOOS == "windows" {
+		names = append(names, "C:escape", "C:/escape", "LICENSES/NUL", "LICENSES/legacy.txt:stream")
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			err := unpackNativeArchive(nativeArchiveFixture(t, tar.Header{Name: name, Typeflag: tar.TypeDir}), t.TempDir())
+			if err == nil || !strings.Contains(err.Error(), "unsafe native archive path") {
+				t.Fatalf("got %v, want unsafe native archive path", err)
+			}
+		})
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,14 +154,23 @@ func TestOfflineReleaseToolRejectsNonRegularInputs(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "symlink")
-	if err := os.Symlink(file, link); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{dir, link} {
-		if _, err := packruntime.RegularFile(path); err == nil {
-			t.Fatal("nonregular release input accepted")
-		}
+	for _, kind := range []string{"directory", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			path := dir
+			if kind == "symlink" {
+				path = filepath.Join(dir, "symlink")
+				if err := os.Symlink(file, path); err != nil {
+					if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+						t.Skipf("Windows symlink creation requires an unavailable privilege: %v", err)
+					}
+					t.Fatal(err)
+				}
+			}
+			if f, err := packruntime.RegularFile(path); err == nil {
+				f.Close()
+				t.Fatal("nonregular release input accepted")
+			}
+		})
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -100,10 +101,22 @@ func TestUpdateReplacesVerifiedBinaryAndRestarts(t *testing.T) {
 	if got := readFile(t, exe); got != "new binary" || restarted != 1 {
 		t.Fatalf("exe = %q, restarts = %d", got, restarted)
 	}
-	if info, _ := os.Stat(exe); info.Mode().Perm()&0o100 == 0 {
+	info, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("replaced binary is not executable: %v", info.Mode())
 	}
-	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(exe), "*")); len(left) != 1 {
+	wantFiles := 1
+	if runtime.GOOS == "windows" {
+		// Windows renames the old executable aside because it may still be running.
+		if !info.Mode().IsRegular() || readFile(t, exe+".old") != "old binary" {
+			t.Fatal("Windows replacement did not retain the old binary")
+		}
+		wantFiles = 2
+	}
+	if left, err := filepath.Glob(filepath.Join(filepath.Dir(exe), "*")); err != nil || len(left) != wantFiles {
 		t.Fatalf("staging files left behind: %v", left)
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,34 +107,40 @@ func TestFixtureInputRejectsAuthorityAndByteExpansion(t *testing.T) {
 	}
 }
 func TestFixtureInputRefusesSymlinkAndOversizedMetadata(t *testing.T) {
-	dir, caller, _, _ := fixtureInput(t)
-	scope := filepath.Join(dir, "scope.json")
-	data, err := os.ReadFile(scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "scope.json")
-	if err := os.WriteFile(outside, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(scope); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, scope); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := loadFixture(dir, caller); err == nil {
-		t.Fatal("symlink accepted")
-	}
-	if err := os.Remove(scope); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(scope, make([]byte, fixtureMetadataBytes+1), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := loadFixture(dir, caller); err == nil {
-		t.Fatal("oversized metadata accepted")
-	}
+	t.Run("symlink", func(t *testing.T) {
+		dir, caller, _, _ := fixtureInput(t)
+		scope := filepath.Join(dir, "scope.json")
+		data, err := os.ReadFile(scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "scope.json")
+		if err := os.WriteFile(outside, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(scope); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, scope); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("Windows symlink creation requires an unavailable privilege: %v", err)
+			}
+			t.Fatal(err)
+		}
+		if _, _, err := loadFixture(dir, caller); err == nil {
+			t.Fatal("symlink accepted")
+		}
+	})
+	t.Run("oversized metadata", func(t *testing.T) {
+		dir, caller, _, _ := fixtureInput(t)
+		scope := filepath.Join(dir, "scope.json")
+		if err := os.WriteFile(scope, make([]byte, fixtureMetadataBytes+1), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadFixture(dir, caller); err == nil {
+			t.Fatal("oversized metadata accepted")
+		}
+	})
 }
 func fixtureResult(t *testing.T, scope readScope) []byte {
 	t.Helper()
@@ -190,6 +198,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 func TestFixtureChildHasEmptyEnvAndBoundedTermination(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("RunFixture supports process supervision only on macOS and Linux; unsupported-platform refusal is tested separately")
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +240,24 @@ func TestRunFixtureRefusesUnreviewedRuntimeAndRemovesPrivateCopies(t *testing.T)
 	}
 	owned := t.TempDir()
 	t.Setenv("TMPDIR", owned)
+	if runtime.GOOS == "windows" {
+		t.Setenv("TMP", owned)
+		t.Setenv("TEMP", owned)
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		data, err := RunFixture(context.Background(), encoded(t, d), executable, dir, caller, trust)
+		if err == nil || err.Error() != "fixture process supervision currently requires macOS or Linux" || len(data) != 0 {
+			t.Fatal("unsupported fixture supervision was not refused", err)
+		}
+		if got, err := os.ReadFile(executable); err != nil || string(got) != string(binary) {
+			t.Fatal("unsupported fixture changed the executable", err)
+		}
+		entries, err := os.ReadDir(owned)
+		if err != nil || len(entries) != 0 {
+			t.Fatal("unsupported fixture created private copies", err)
+		}
+		return
+	}
 	if _, err := RunFixture(context.Background(), encoded(t, d), executable, dir, caller, trust); err == nil || !strings.Contains(err.Error(), "reviewed portable worker") {
 		t.Fatal("unreviewed source accepted", err)
 	}

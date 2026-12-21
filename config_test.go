@@ -7,20 +7,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-func TestConfigRoundTrip(t *testing.T) {
-	// Point UserConfigDir at a temp dir: HOME drives it on both darwin
-	// ($HOME/Library/Application Support) and linux ($HOME/.config, once XDG is
-	// cleared). Windows uses %AppData%, so skip there.
+func isolateUserConfig(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("DTX_AGENT_CONFIG_DIR", "")
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", "")
-	if base, err := os.UserConfigDir(); err != nil || !strings.HasPrefix(base, dir) {
-		t.Skipf("UserConfigDir not under temp HOME here (base=%s err=%v)", base, err)
+	t.Setenv("APPDATA", dir)
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
 	}
+	rel, err := filepath.Rel(dir, base)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("UserConfigDir outside temporary profile: base=%s err=%v", base, err)
+	}
+	return base
+}
+
+func TestConfigRoundTrip(t *testing.T) {
+	isolateUserConfig(t)
 
 	in := Config{APIURL: "https://api.deltatronix.io", AgentID: "a1", AgentToken: "secret"}
 	if err := saveConfig(in); err != nil {
@@ -32,8 +43,12 @@ func TestConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	// Go's Windows file modes do not represent Unix owner/group permissions.
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Errorf("config perms = %o, want 600", perm)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatal("config is not a regular file")
 	}
 
 	out, err := loadConfig()
@@ -71,8 +86,32 @@ func TestIsolatedAgentProfilePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(config)
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatal("profile token is not private")
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatal("profile config is not a regular file")
+	}
+	if got, err := loadConfig(); err != nil || got.AgentToken != "test-token" {
+		t.Fatal("profile token did not round trip", err)
+	}
+	if runtime.GOOS == "windows" {
+		// Exercise replacement and removal; POSIX mode bits cannot prove Windows ACLs.
+		if err := saveConfig(Config{AgentToken: "replacement-test-token"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loadConfig(); err != nil || got.AgentToken != "replacement-test-token" {
+			t.Fatal("profile token replacement failed", err)
+		}
+		if err := deleteConfig(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(config); !os.IsNotExist(err) {
+			t.Fatal("deleted profile config remains", err)
+		}
 	}
 	t.Setenv("DTX_AGENT_CONFIG_DIR", "relative")
 	if _, err := configPath(); err == nil {
@@ -92,11 +131,7 @@ func TestPairingCodeStdinIsBounded(t *testing.T) {
 }
 
 func TestDefaultAgentProfilePathsRemainCompatible(t *testing.T) {
-	t.Setenv("DTX_AGENT_CONFIG_DIR", "")
-	base, err := os.UserConfigDir()
-	if err != nil {
-		t.Skip(err)
-	}
+	base := isolateUserConfig(t)
 	config, _ := configPath()
 	llm, _ := llmConfigPath()
 	if config != filepath.Join(base, "dtx-agent", "config.json") || llm != filepath.Join(base, "dtx-agent", "llm.txt") || defaultLogPath() != filepath.Join(base, "dtx-agent", "dtx-agent.log") {
