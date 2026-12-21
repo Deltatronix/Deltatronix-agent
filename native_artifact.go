@@ -102,7 +102,7 @@ func unpackNativeArchive(data []byte, dest string) error {
 			return errors.New("unsafe native archive path")
 		}
 		if h.Typeflag == tar.TypeDir && name != nativeTextFont && name != nativeTextFontLicense {
-			if err := os.MkdirAll(filepath.Join(dest, name), 0755); err != nil {
+			if err := makeNativeArchiveDirs(dest, name); err != nil {
 				return err
 			}
 			continue
@@ -117,21 +117,25 @@ func unpackNativeArchive(data []byte, dest string) error {
 		if name != "shape-native" && name != "replicad_single.wasm" && name != "planegcs.wasm" && name != nativeTextFont && !strings.HasPrefix(name, "LICENSES/") && name != "NOTICE" && name != "provenance.json" {
 			return fmt.Errorf("unexpected native archive entry %s", name)
 		}
-		path := filepath.Join(dest, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		if err := makeNativeArchiveDirs(dest, path.Dir(name)); err != nil {
 			return err
 		}
+		localPath := filepath.Join(dest, name)
 		mode := os.FileMode(0644)
 		if name == "shape-native" {
 			mode = 0755
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		f, err := os.OpenFile(localPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
 		_, copyErr := io.CopyN(f, tr, h.Size)
+		var chmodErr error
+		if copyErr == nil {
+			chmodErr = f.Chmod(mode)
+		}
 		closeErr := f.Close()
-		if err := errors.Join(copyErr, closeErr); err != nil {
+		if err := errors.Join(copyErr, chmodErr, closeErr); err != nil {
 			return err
 		}
 		fontPresent = fontPresent || name == nativeTextFont
@@ -146,6 +150,32 @@ func unpackNativeArchive(data []byte, dest string) error {
 	// Both optional members share the owner-signed archive's hash identity.
 	if fontPresent != fontLicensePresent {
 		return errors.New("native archive must pair Inter-Regular.ttf with LICENSES/Inter-OFL.txt")
+	}
+	return nil
+}
+
+// Only validated archive-relative directories are made traversable. Never
+// chmod dest or its ancestors: the private job parent protects staged data.
+func makeNativeArchiveDirs(dest, relative string) error {
+	dir := dest
+	for _, part := range strings.Split(relative, "/") {
+		if part == "." {
+			continue
+		}
+		dir = filepath.Join(dir, part)
+		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return errors.New("native archive directory is not a directory")
+		}
+		if err := os.Chmod(dir, 0755); err != nil {
+			return err
+		}
 	}
 	return nil
 }
