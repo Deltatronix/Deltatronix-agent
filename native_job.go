@@ -115,7 +115,7 @@ func fetchNativeInput(ctx context.Context, f nativeFile, dest string) error {
 	if int64(len(data)) != f.Size || hashNative(data) != f.Hash {
 		return errors.New("native input hash/size mismatch")
 	}
-	return os.WriteFile(dest, data, 0644)
+	return writeNativeInputFile(dest, data)
 }
 
 type nativeManifestFile struct {
@@ -344,9 +344,7 @@ func (a *agent) runNativeJob(jobID string, p *nativePayload) {
 		fail(err)
 		return
 	}
-	job := nativeChildManifest(p)
-	data, _ := json.Marshal(job)
-	if err := os.WriteFile(filepath.Join(input, "job.json"), data, 0644); err != nil {
+	if err := writeNativeJobManifest(input, p); err != nil {
 		fail(err)
 		return
 	}
@@ -624,4 +622,27 @@ func nativeResultFrame(jobID string, p *nativePayload, summary, receipt map[stri
 func nativeSummaryCount(value any, max float64) bool {
 	number, ok := value.(float64)
 	return ok && number >= 0 && number <= max && number == float64(int64(number))
+}
+
+func writeNativeJobManifest(input string, p *nativePayload) error {
+	data, err := json.Marshal(nativeChildManifest(p))
+	if err != nil {
+		return err
+	}
+	return writeNativeInputFile(filepath.Join(input, "job.json"), data)
+}
+
+// Staging lives below a private job directory. The read-only bind mount must
+// expose these files to UID 65534 even when the service inherits umask 0077.
+func writeNativeInputFile(dest string, data []byte) error {
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	var chmodErr error
+	if writeErr == nil {
+		chmodErr = f.Chmod(0644)
+	}
+	return errors.Join(writeErr, chmodErr, f.Close())
 }
