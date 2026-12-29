@@ -11,6 +11,7 @@ const (
 	statusReconnecting  = "Reconnecting…"
 	statusNoLLM         = "No LLM backend"
 	statusNoVisionModel = "Connected — no vision model"
+	statusPairingGone   = "Pairing removed — pair this computer again"
 )
 
 // Status is broadcast from the connect loop to any observers (the tray menu

@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,11 +25,25 @@ import (
 // It's a var (not const) so loadLLMBase and tests can point it elsewhere.
 var llmBase = defaultBackendURL
 
-// Only send model inputs to the configured endpoint. Model discovery and
-// image reads must not follow redirects to a different source either.
-var visionHTTP = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-	return http.ErrUseLastResponse
-}}
+// Only send model inputs to the configured endpoint: no redirect and no
+// environment proxy, also for a model server on another machine.
+var visionHTTP = directHTTP(nil)
+
+// apiHTTP reaches Deltatronix and its photo host. An environment proxy may
+// tunnel HTTPS, which hides the bytes from it, and never carries plain HTTP.
+var apiHTTP = directHTTP(func(r *http.Request) (*url.URL, error) {
+	if r.URL.Scheme != "https" {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(r)
+})
+
+func directHTTP(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = proxy
+	transport.DisableCompression = true // a size limit counts the bytes that were sent
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
 
 // probeModels returns the model ids the server has loaded, or an error if the
 // server is unreachable. Uses the OpenAI-compatible GET /v1/models.

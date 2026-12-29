@@ -13,6 +13,9 @@ type Config struct {
 	APIURL     string `json:"apiUrl"`
 	AgentID    string `json:"agentId"`
 	AgentToken string `json:"agentToken"`
+	// Leased is set once this pairing had a leased session. From then on it never
+	// uses the older job protocol again (docs/leased-compute.md).
+	Leased bool `json:"leased,omitempty"`
 }
 
 // A separate profile isolates QA pairing from an existing desktop connection.
@@ -76,9 +79,44 @@ func saveConfig(c Config) error {
 	if err != nil {
 		return err
 	}
+	// Replace the file in one step, so a crash cannot lose the pairing. A file that
+	// is mounted on its own cannot be replaced and is written in place.
+	if replaceConfig(path, data) == nil {
+		return nil
+	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return err
 	}
 	// WriteFile only applies perms when creating; force 0600 on an existing file too.
 	return os.Chmod(path, 0o600)
+}
+
+func replaceConfig(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".config-*") // created with 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // gone once renamed into place
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// recordLeased keeps the choice of the leased protocol across a restart. A
+// pairing that is no longer the saved one has nothing to start from later.
+func recordLeased(cfg Config) error {
+	saved, err := loadConfig()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if saved.Leased || pairingKey(saved) != pairingKey(cfg) {
+		return nil
+	}
+	saved.Leased = true
+	return saveConfig(saved)
 }
