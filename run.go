@@ -276,7 +276,9 @@ func serve(parent context.Context, cfg Config, url string) (connected bool, err 
 	// which is still running from the last connection.
 	var recoveryErr error
 	if !desk.running() {
-		recoveryErr = reconcileNativeContainers(ctx, cfg.AgentID)
+		if recoveryErr = reconcileNativeContainers(ctx, cfg.AgentID); recoveryErr == nil {
+			desk.setUnclean(false)
+		}
 	}
 	if recoveryErr != nil {
 		log.Printf("native recovery unavailable: %v", recoveryErr)
@@ -498,7 +500,7 @@ func (a *agent) probeAndAdvertise() {
 		a.mu.Unlock()
 		return // wait for the server's config frame before deciding
 	}
-	if a.desk.takeUnclean() {
+	if a.desk.isUnclean() {
 		a.nativeReady = false // a leased Shape job left something behind
 	}
 	models := a.visionModels
@@ -535,6 +537,9 @@ func (a *agent) probeAndAdvertise() {
 	a.mu.Unlock()
 	if !ready && !busy {
 		ready = reconcileNativeContainers(a.ctx, a.cfg.AgentID) == nil
+		if ready {
+			a.desk.setUnclean(false)
+		}
 		a.mu.Lock()
 		a.nativeReady = ready
 		a.mu.Unlock()

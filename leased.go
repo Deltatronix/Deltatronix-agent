@@ -108,7 +108,6 @@ type leasedJob struct {
 	ctx       context.Context
 	stop      context.CancelFunc
 	runUntil  time.Time
-	done      chan struct{} // closed once the run has stopped and cleaned up
 	nudge     chan struct{} // tells keep that something changed
 
 	until     time.Time // the end of the lease
@@ -117,7 +116,7 @@ type leasedJob struct {
 	session   string          // the connection on which Backend last confirmed the lease
 	cancelled bool            // Backend ended it and waits for a last frame
 	lost      bool            // its time ran out here, or another job replaced it
-	stopped   bool            // done is closed
+	stopped   bool            // the run has stopped and cleaned up
 	final     json.RawMessage // the exact last frame, kept until its receipt
 	sent      bool            // final went out on this connection
 	again     time.Time       // when Backend wants to see final once more
@@ -148,7 +147,7 @@ type leaseDesk struct {
 	job          *leasedJob
 	runs         int           // runs that have not stopped, replaced ones included
 	unclean      bool          // a Shape run left a container or files behind
-	changed      chan struct{} // closed and replaced when a lease or connection changes
+	changed      chan struct{} // closed and replaced when a lease, connection or run changes
 }
 
 // Desks live as long as the process, like chatReplay, one for each exact pairing.
@@ -302,7 +301,7 @@ func (a *agent) resume() {
 	last.mu.Unlock()
 	a.mu.Lock()
 	a.lastCap, a.chatReady, a.chatProbed, a.bytesPerToken = vision, chat, probed, ratio
-	a.nativeCap = native && a.nativeReady
+	a.nativeCap = native && a.nativeReady && !a.desk.isUnclean()
 	a.advertised = true
 	a.mu.Unlock()
 	a.writeMu.Lock()
@@ -325,14 +324,15 @@ func (d *leaseDesk) isLeased() bool {
 	return d.leased
 }
 
-// holding reports a job that is not settled yet, connected or not.
+// holding reports a job that is not settled yet, connected or not, or a run that
+// has not stopped although its job is gone.
 func (d *leaseDesk) holding() bool {
 	if d == nil {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.job != nil
+	return d.job != nil || d.runs > 0
 }
 
 func (d *leaseDesk) running() bool {
@@ -347,24 +347,27 @@ func (d *leaseDesk) previous() *agent {
 	return d.last
 }
 
-func (d *leaseDesk) markUnclean() {
+// setUnclean notes that a Shape run left something behind. Only a recovery that
+// succeeded clears the note, and no Shape job runs before that.
+func (d *leaseDesk) setUnclean(unclean bool) {
+	if d == nil {
+		return
+	}
 	d.mu.Lock()
-	d.unclean = true
+	d.unclean = unclean
 	d.mu.Unlock()
 }
 
-func (d *leaseDesk) takeUnclean() bool {
+func (d *leaseDesk) isUnclean() bool {
 	if d == nil {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	unclean := d.unclean
-	d.unclean = false
-	return unclean
+	return d.unclean
 }
 
-// changedLocked wakes everyone who waits for a confirmed lease.
+// changedLocked wakes everyone who waits for a confirmed lease or a stopped run.
 func (d *leaseDesk) changedLocked() {
 	close(d.changed)
 	d.changed = make(chan struct{})
@@ -483,7 +486,7 @@ func (d *leaseDesk) assign(a *agent, leaseID, jobID string, data []byte) {
 	if refusal != nil {
 		lease, run = refusalTime, refusalTime
 	}
-	j := &leasedJob{id: jobID, lease: leaseID, runUntil: arrived.Add(run), done: make(chan struct{}), nudge: make(chan struct{}, 1)}
+	j := &leasedJob{id: jobID, lease: leaseID, runUntil: arrived.Add(run), nudge: make(chan struct{}, 1)}
 	j.until = earlier(arrived.Add(lease), j.runUntil)
 
 	a.mu.Lock()
@@ -493,10 +496,8 @@ func (d *leaseDesk) assign(a *agent, leaseID, jobID string, data []byte) {
 	d.mu.Lock()
 	// Stop a little early, so a slow model still leaves time to say so.
 	j.ctx, j.stop = context.WithDeadline(d.parent, j.runUntil.Add(-min(run/10, 5*time.Second)))
-	var last <-chan struct{}
 	if d.job != nil {
 		d.loseLocked(d.job)
-		last = d.job.done
 	}
 	d.job = j
 	d.runs++
@@ -504,18 +505,35 @@ func (d *leaseDesk) assign(a *agent, leaseID, jobID string, data []byte) {
 	d.mu.Unlock()
 	a.mu.Unlock()
 	go d.keep(j)
-	go d.run(j, last, work, refusal)
+	go d.run(j, work, refusal)
 }
 
-func (d *leaseDesk) run(j *leasedJob, last <-chan struct{}, work leasedWork, refusal error) {
-	defer d.wg.Done()
-	if refusal == nil && last != nil {
-		select {
-		case <-last:
-		case <-j.ctx.Done():
-		case <-time.After(drainWait):
-			refusal = errDeviceBusy
+// alone waits until no earlier run is left, also one that outlived a job which was
+// refused because of it. False means that such a run still has not stopped.
+func (d *leaseDesk) alone(ctx context.Context) bool {
+	limit := time.NewTimer(drainWait)
+	defer limit.Stop()
+	for {
+		d.mu.Lock()
+		free, changed := d.runs == 1, d.changed
+		d.mu.Unlock()
+		if free {
+			return true
 		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return true // this job ended first, so its work never starts
+		case <-limit.C:
+			return false
+		}
+	}
+}
+
+func (d *leaseDesk) run(j *leasedJob, work leasedWork, refusal error) {
+	defer d.wg.Done()
+	if refusal == nil && !d.alone(j.ctx) {
+		refusal = errDeviceBusy
 	}
 	if refusal != nil {
 		d.finish(j, nil, refusal)
@@ -565,7 +583,7 @@ func (d *leaseDesk) finish(j *leasedJob, result json.RawMessage, err error) {
 	}
 	j.stopped = true
 	d.runs--
-	close(j.done)
+	d.changedLocked()
 	d.mu.Unlock()
 	d.speak(j)
 	j.wake()
@@ -604,13 +622,18 @@ func (d *leaseDesk) keep(j *leasedJob) {
 		}
 		over := j.settled || (j.lost && j.stopped)
 		var a *agent
-		if over && d.job == j {
-			d.job, a = nil, d.conn
+		if over {
+			if d.job == j {
+				d.job = nil
+			}
+			if d.job == nil {
+				a = d.conn
+			}
 		}
 		d.mu.Unlock()
 		if over {
 			if a != nil {
-				a.requestProbe() // probing pauses while a job is held
+				a.requestProbe() // probing pauses while a job is held or still stopping
 			}
 			return
 		}

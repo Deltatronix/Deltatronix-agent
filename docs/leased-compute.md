@@ -59,7 +59,7 @@ A pairing belongs to no login. Signing out ends the jobs of that login with `job
 4. The last frame is kept byte for byte. It is sent again after `retry` or a new connection, and dropped after `stored` or `refused`.
 5. All times count from the arrival of the frame. The end of the lease, the session or `runFor` stops the model or container, and **nothing is sent for that run**.
 
-One device holds one job. When Backend assigns another one, the earlier lease is gone, so its run is stopped first. The new job waits at most 10 seconds for that and otherwise answers `COMPUTE_DEVICE_BUSY` with `retry: true`. The same answer is given while an update restarts the agent. Nothing else sets `retry`.
+One device holds one job. When Backend assigns another one, the earlier lease is gone, so its run is stopped first. The new job waits at most 10 seconds for that and otherwise answers `COMPUTE_DEVICE_BUSY` with `retry: true`. Every later job gets that answer too until the old run has really stopped. The same answer is given while an update restarts the agent. Nothing else sets `retry`.
 
 **Short disconnect.** The run goes on. The next connection first repeats what the last one had verified, together with the lease, and does not probe a model before that. Downloads and exports wait until Backend has confirmed the lease on the new session. An update does not restart the agent meanwhile.
 
@@ -103,6 +103,7 @@ Inputs, runtime and exports use the routes under `/compute/leases/<leaseId>/` of
 ## Open before anyone enables this
 
 - **Backend #1756:** everything under "What stays held", "Joining other drafts" and "Before anyone enables this" in its contract. In particular the paid browser `/llm` relay (#1748), the recheck of the person who made a pairing code (#1731, #1748), funding of `compute.job`, and the original photo in the public bucket (#1738, #1742).
+- **Reconnect during an export:** at `f8b5cc6f` a chunk or completion that is still running stays bound to the old session. When the lease moves to the new connection, Backend refuses that request and fails the job. The companion then reports the failure and cannot save the export.
 - **Older Backend:** it cannot tell a removed pairing from a fault. A pairing that never had a session therefore keeps retrying after 4401, at most once a minute.
 - **Browser clients:** Home, PCB and Shape must send the transport and request ID headers.
 - **Not proven:** this companion against a real Backend, two replicas, a real local model or Docker run under a lease, and a laptop that sleeps during a job.

@@ -128,6 +128,16 @@ func TestLeasedDocumentExpandsWithinItsSize(t *testing.T) {
 	}
 }
 
+func TestPartOutOfTimeNamesTheRunLimit(t *testing.T) {
+	d, j := heldJob(t, "")
+	ctx, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	p := decodePart(t, leasedPartPayload(t, j.lease, "regenerate", nil, nil))
+	if _, err := (&agent{desk: d}).leasedPart(p)(ctx, j); err != errRunLimit {
+		t.Fatalf("got %v", err)
+	}
+}
+
 type exportFixture struct {
 	dir              string
 	p                *nativePayload

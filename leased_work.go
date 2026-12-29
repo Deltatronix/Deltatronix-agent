@@ -62,7 +62,7 @@ func (a *agent) leasedWork(f leasedAssignment) (leasedWork, error) {
 		return nil, errLeaseInvalid
 	}
 	a.mu.Lock()
-	models, vision, chat, ratio, native := a.visionModels, a.lastCap, a.chatReady, a.bytesPerToken, a.nativeCap && a.nativeReady
+	models, vision, chat, ratio, native := a.visionModels, a.lastCap, a.chatReady, a.bytesPerToken, a.nativeCap && a.nativeReady && !a.desk.isUnclean()
 	a.mu.Unlock()
 	switch f.JobType {
 	case "LLM_VISION":
@@ -315,10 +315,13 @@ func (a *agent) leasedPart(p *nativePayload) leasedWork {
 			},
 		})
 		if !clean {
-			d.markUnclean()
+			d.setUnclean(true)
 			return nil, errShapeCleanup
 		}
 		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, errRunLimit
+			}
 			// The native errors can quote the document or a path.
 			if codedError.MatchString(err.Error()) {
 				return nil, err

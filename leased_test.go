@@ -565,10 +565,79 @@ func heldJob(t *testing.T, apiURL string) (*leaseDesk, *leasedJob) {
 	t.Cleanup(stop)
 	soon := time.Now().Add(time.Minute)
 	j := &leasedJob{id: leaseN(10), lease: leaseN(20), ctx: ctx, stop: stop, runUntil: soon, until: soon, started: true, accepted: true,
-		session: leaseN(1), done: make(chan struct{}), nudge: make(chan struct{}, 1)}
+		session: leaseN(1), nudge: make(chan struct{}, 1)}
 	d := &leaseDesk{cfg: Config{APIURL: apiURL, AgentToken: "leased-token"}, session: leaseN(1), sessionUntil: soon,
 		renewEvery: time.Hour, frameBytes: maxResultFrame, job: j, runs: 1, changed: make(chan struct{})}
 	return d, j
+}
+
+// A run that does not stop, such as a hung Docker call, keeps the device busy for
+// every later job, not only for the first one that waited for it.
+func TestARunThatDoesNotStopBlocksEveryLaterJob(t *testing.T) {
+	old := drainWait
+	drainWait = 20 * time.Millisecond
+	t.Cleanup(func() { drainWait = old })
+	d, stuck := heldJob(t, t.TempDir()) // the address only has to differ from every other test run
+	d.parent = context.Background()
+	t.Cleanup(d.close)
+	a := &agent{desk: d, cfg: d.cfg, visionModels: []string{"fixture-vision:4b"}, lastCap: true}
+	assign := func(n int) {
+		t.Helper()
+		data, err := json.Marshal(leasedPhotoFrame(n, 100+n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.assign(a, leaseN(100+n), leaseN(n), data)
+	}
+	wait := func(what string, reached func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			d.mu.Lock()
+			ok := reached()
+			d.mu.Unlock()
+			if ok {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
+	for _, n := range []int{11, 12} {
+		assign(n)
+		var final json.RawMessage
+		wait("a job began beside the earlier run", func() bool { final = d.job.final; return final != nil })
+		var frame wireFrame
+		if err := json.Unmarshal(final, &frame); err != nil || !frame.Retry || !strings.HasPrefix(frame.Error, "COMPUTE_DEVICE_BUSY: ") {
+			t.Fatalf("job %d: got %s", n, final)
+		}
+		d.receipt(leasedFrame{JobID: leaseN(n), LeaseID: leaseN(100 + n), Status: "refused"})
+		wait("the refused job was kept", func() bool { return d.job == nil })
+		if !d.holding() {
+			t.Fatal("an update or a recovery could begin during the run")
+		}
+	}
+	d.finish(stuck, nil, errLeaseFailed)
+	assign(13)
+	wait("the device stayed busy after the run had stopped", func() bool { return d.job.started })
+}
+
+func TestShapeWaitsUntilTheDeviceIsClean(t *testing.T) {
+	d, _ := heldJob(t, t.TempDir())
+	a := &agent{desk: d, cfg: d.cfg, nativeCap: true, nativeReady: true}
+	payload, err := json.Marshal(leasedPartPayload(t, leaseN(20), "regenerate", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := leasedAssignment{JobType: "SHAPE_NATIVE", JobID: leaseN(10), LeaseID: leaseN(20), Attempt: 1, Payload: payload}
+	d.setUnclean(true)
+	if _, err := a.leasedWork(f); err != errShapeDevice {
+		t.Fatalf("a Shape job could run beside a container that was left behind: %v", err)
+	}
+	d.setUnclean(false)
+	if _, err := a.leasedWork(f); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFramesOfAnotherLeaseChangeNothing(t *testing.T) {
@@ -637,6 +706,37 @@ func TestOnlyTheSavedPairingIsMarkedLeased(t *testing.T) {
 	path, _ := configPath()
 	if left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".config-*")); err != nil || len(left) != 0 {
 		t.Fatalf("a temporary config with the token was left behind: %v", left)
+	}
+}
+
+// Disconnecting or pairing again can meet the first leased session of the old pairing.
+func TestTheLeasedNoteBringsNoPairingBack(t *testing.T) {
+	isolateUserConfig(t)
+	old := Config{APIURL: "https://api.invalid", AgentID: "old", AgentToken: "old-token"}
+	replacement := Config{APIURL: "https://api.invalid", AgentID: "new", AgentToken: "new-token"}
+	for i := range 50 {
+		if err := saveConfig(old); err != nil {
+			t.Fatal(err)
+		}
+		noted := make(chan error, 1)
+		go func() { noted <- recordLeased(old) }()
+		deleted := i%2 == 0
+		var err error
+		if deleted {
+			err = deleteConfig()
+		} else {
+			err = saveConfig(replacement)
+		}
+		if err := errors.Join(err, <-noted); err != nil {
+			t.Fatal(err)
+		}
+		got, err := loadConfig()
+		if deleted && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a deleted pairing came back: %v", err)
+		}
+		if !deleted && (err != nil || got != replacement) {
+			t.Fatalf("the new pairing was overwritten: %v", err)
+		}
 	}
 }
 
