@@ -66,7 +66,7 @@ func connectForever(cfg Config) {
 // (via supervisor.stop) to disconnect live; headless passes a background ctx.
 func connectLoop(ctx context.Context, cfg Config) {
 	url := wsURL(cfg.APIURL)
-	log.Printf("dtx-agent starting; connecting to %s as agent %s", url, cfg.AgentID)
+	log.Printf("dtx-agent starting")
 	setStatus(statusConnecting)
 
 	backoff := backoffMin
@@ -81,7 +81,13 @@ func connectLoop(ctx context.Context, cfg Config) {
 		if connected && closeStatus != websocket.StatusCode(4401) && closeStatus != websocket.StatusPolicyViolation {
 			backoff = backoffMin
 		}
-		if err != nil {
+		// Close reasons and transport errors can quote server text and addresses.
+		switch {
+		case closeStatus != -1:
+			log.Printf("connection ended: close status %d", closeStatus)
+		case connected:
+			log.Printf("connection ended: connection lost")
+		case err != nil:
 			log.Printf("connection ended: %v", err)
 		}
 		if ctx.Err() != nil {
@@ -162,6 +168,7 @@ type agent struct {
 	nativeCap      bool
 	nativeReady    bool
 	jobs           map[string]context.CancelFunc
+	probed         chan struct{}                      // closed on the first advertisement; nil unless a photo job waits for it
 	refusals       map[[sha256.Size]byte]refusedRound // owned by the single active chat job
 
 	packRegistration *runnerRegistration
@@ -209,11 +216,14 @@ func serve(parent context.Context, cfg Config, url string) (connected bool, err 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+	conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + cfg.AgentToken}},
 	})
 	if err != nil {
-		return false, err
+		if resp != nil {
+			return false, fmt.Errorf("handshake refused with HTTP status %d", resp.StatusCode)
+		}
+		return false, errors.New("compute server unreachable")
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
@@ -258,13 +268,13 @@ func (a *agent) send(v any) {
 func (a *agent) sendLocked(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		log.Printf("marshal frame: %v", err)
+		log.Printf("marshal frame failed")
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
 	if err := a.conn.Write(ctx, websocket.MessageText, b); err != nil {
-		log.Printf("write frame: %v", err)
+		log.Printf("write frame failed")
 	}
 }
 
@@ -341,6 +351,10 @@ func (a *agent) dispatch(data []byte) {
 	var f Frame
 	if err := json.Unmarshal(data, &f); err != nil {
 		log.Printf("bad compute frame")
+		// The backend holds this device's slot until an assignment gets a result.
+		if header.Type == "job.assign" || header.Type == "LLM_VISION" {
+			reject(visionInvalidRequest)
+		}
 		return
 	}
 	switch routeFrame(f) {
@@ -355,7 +369,7 @@ func (a *agent) dispatch(data []byte) {
 		if !validChatName(f.JobID, 128) || decodeChatJSON(native.Payload, &payload) != nil ||
 			!validChatName(payload.Model, 200) || payload.Prompt == "" || len(payload.Files) != 1 ||
 			len(payload.ResponseSchema) == 0 {
-			reject("VISION_INVALID_REQUEST")
+			reject(visionInvalidRequest)
 			return
 		}
 		a.runJob(f.JobID, &payload, nil)
@@ -495,6 +509,10 @@ func (a *agent) probeAndAdvertise() {
 	a.bytesPerToken = bytesPerToken
 	a.nativeCap = nativeAvailable
 	a.advertised = true
+	if a.probed != nil {
+		close(a.probed)
+		a.probed = nil
+	}
 	a.mu.Unlock()
 
 	if !changed {
@@ -533,14 +551,73 @@ func (a *agent) cancelJob(jobID string) {
 	}
 }
 
+// Home shows a failed photo job's error as is, so each code carries fixed text.
+const (
+	visionInvalidRequest   = "VISION_INVALID_REQUEST: the photo request was malformed"
+	visionModelUnavailable = "VISION_MODEL_UNAVAILABLE: install or load a compatible vision model on the paired computer, then try again"
+	visionCancelled        = "VISION_CANCELLED: the photo request was stopped"
+)
+
+// visionRefusal says why a photo job cannot take the slot, or "". Requires mu.
+func (a *agent) visionRefusal(p *VisionPayload) string {
+	switch {
+	case !a.lastCap || !slices.Contains(a.visionModels, p.Model):
+		return visionModelUnavailable
+	case a.busy:
+		return "agent busy: one job at a time"
+	}
+	return ""
+}
+
+// holdVision keeps a photo job that arrived before this connection's first
+// advertisement. On reconnect the backend assigns queued photos from the stored
+// llm.vision before it sends config, and a refusal would fail them for good.
+// The job stays cancellable and unaccepted. Requires mu; releases it.
+func (a *agent) holdVision(jobID string, p *VisionPayload) {
+	if a.probed == nil {
+		a.probed = make(chan struct{})
+	}
+	probed := a.probed
+	jctx, cancel := context.WithCancel(a.ctx)
+	a.jobs[jobID] = cancel
+	a.mu.Unlock()
+	a.launchJob(func() {
+		select {
+		case <-probed:
+		case <-jctx.Done():
+		}
+		a.mu.Lock()
+		refusal := a.visionRefusal(p)
+		if jctx.Err() != nil {
+			refusal = visionCancelled
+		}
+		if refusal != "" {
+			delete(a.jobs, jobID)
+			a.mu.Unlock()
+			cancel()
+			a.send(resultFrame(jobID, nil, refusal))
+			return
+		}
+		a.busy, a.visionJobID = true, jobID
+		a.mu.Unlock()
+		a.executeJob(jobID, p, nil, jctx, cancel)
+	})
+}
+
 // runJob admits vision and chat to the same cancellable slot before returning
 // to the read loop, so an immediately following job.cancel cannot miss the job.
 func (a *agent) runJob(jobID string, p *VisionPayload, chatJob *chatAssignment) {
 	a.mu.Lock()
-	if chatJob == nil && (!a.advertised || !a.lastCap || p == nil || !slices.Contains(a.visionModels, p.Model)) {
-		a.mu.Unlock()
-		a.send(resultFrame(jobID, nil, "VISION_MODEL_UNAVAILABLE"))
+	if chatJob == nil && !a.advertised {
+		a.holdVision(jobID, p)
 		return
+	}
+	if chatJob == nil {
+		if refusal := a.visionRefusal(p); refusal != "" {
+			a.mu.Unlock()
+			a.send(resultFrame(jobID, nil, refusal))
+			return
+		}
 	}
 	if chatJob != nil && !a.advertised {
 		// The backend restores llm.chat on reconnect, before this connection's
@@ -631,7 +708,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 	var result json.RawMessage
 	var err error
 	if probeErr != nil || !slices.Contains(acceptable, p.Model) || !hasVisionModel(installed, acceptable) {
-		err = errors.New("VISION_MODEL_UNAVAILABLE")
+		err = errors.New(visionModelUnavailable)
 	} else {
 		p.Model = pickModel(p.Model, installed, acceptable)
 		result, err = doVision(ctx, p)
@@ -640,9 +717,9 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 	// return raw provider or download errors in a result frame or a log.
 	switch finish(ctx) {
 	case context.Canceled:
-		err = errors.New("VISION_CANCELLED")
+		err = errors.New(visionCancelled)
 	case context.DeadlineExceeded:
-		err = errors.New("VISION_LOCAL_TIMEOUT")
+		err = fmt.Errorf("VISION_LOCAL_TIMEOUT: the local model did not finish within %d s", int(chatTimeout/time.Second))
 	}
 	if err != nil {
 		a.send(resultFrame(jobID, nil, err.Error()))
@@ -660,7 +737,7 @@ func doVision(ctx context.Context, p *VisionPayload) (json.RawMessage, error) {
 	for _, f := range p.Files {
 		b, err := download(ctx, f.URL)
 		if err != nil {
-			return nil, errors.New("VISION_IMAGE_UNAVAILABLE")
+			return nil, errors.New("VISION_IMAGE_UNAVAILABLE: the photo could not be downloaded")
 		}
 		img := toOllamaImage(b)
 		uri := "data:" + http.DetectContentType(img) + ";base64," + base64.StdEncoding.EncodeToString(img)

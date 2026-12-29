@@ -530,8 +530,8 @@ func refusedStandIn(call chatToolCall) chatToolCall {
 
 // A mixed tool round is local to this paired connection. Call IDs alone
 // are model-generated and can repeat across unrelated conversations.
-// Match the exact offered tools, preceding history and returned assistant
-// message without retaining the user's text or the valid call arguments.
+// Match the offered tools, preceding history and returned assistant message
+// without retaining the user's text or the valid call arguments.
 type refusedRound struct {
 	calls     []chatToolCall
 	refusals  []chatMessage
@@ -540,9 +540,31 @@ type refusedRound struct {
 
 const refusedRoundsCap = 1024
 
+// replayForm is a message independent of its JSON spelling. The browser parses
+// and re-encodes each answer, so escapes, numbers and argument spacing change
+// and empty content comes back as null.
+func replayForm(m chatMessage) []any {
+	var text string
+	_ = json.Unmarshal(m.Content, &text) // null stays ""
+	calls := make([]any, len(m.ToolCalls))
+	for i, call := range m.ToolCalls {
+		var args any
+		if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
+			args = call.Function.Arguments
+		}
+		calls[i] = []any{call.ID, call.Function.Name, args}
+	}
+	return []any{m.Role, text, m.ToolCallID, calls}
+}
+
 func roundKey(p chatPayload, answer chatMessage) [sha256.Size]byte {
+	messages := make([]any, 0, len(p.Messages)+1)
+	for _, m := range p.Messages {
+		messages = append(messages, replayForm(m))
+	}
+	messages = append(messages, replayForm(answer))
 	// Both inputs were validated before admission.
-	data, _ := json.Marshal([]any{p.Model, p.Tools, p.Messages, answer})
+	data, _ := json.Marshal([]any{p.Model, p.Tools, messages})
 	return sha256.Sum256(data)
 }
 
@@ -550,8 +572,18 @@ func (a *agent) keepRefusedCalls(p chatPayload, answer chatMessage, refused []ch
 	if a.refusals == nil {
 		a.refusals = make(map[[sha256.Size]byte]refusedRound)
 	}
+	round := refusedRound{calls: refused, refusals: refusals, expiresAt: time.Now().Add(time.Hour)}
 	if len(a.refusals) < refusedRoundsCap {
-		a.refusals[roundKey(p, answer)] = refusedRound{calls: refused, refusals: refusals, expiresAt: time.Now().Add(time.Hour)}
+		a.refusals[roundKey(p, answer)] = round
+	}
+	// The editors' runtime ends each request with one user message of current
+	// observations, after the prompt or a tool result, and moves it past the
+	// round on replay. Every message before it must still match.
+	n := len(p.Messages)
+	if n > 1 && p.Messages[n-1].Role == "user" && slices.Contains([]string{"user", "tool"}, p.Messages[n-2].Role) &&
+		len(a.refusals) < refusedRoundsCap {
+		p.Messages = p.Messages[:n-1]
+		a.refusals[roundKey(p, answer)] = round
 	}
 }
 

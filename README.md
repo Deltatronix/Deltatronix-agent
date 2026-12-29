@@ -287,9 +287,11 @@ HTTP(S) `/v1` servers, disables HTTP proxies and rejects redirects. Existing
 vision model matching and substitution still work for installed models.
 
 Vision requires a fresh capability advertisement and a compatible installed
-model at dispatch. The existing storage job sends one photo to the configured
-vision server. Choose a server you trust. Model listing, photo retrieval and
-vision requests reject redirects. Provider errors return a code and, when
+model at dispatch. The backend assigns queued photos as soon as the companion
+reconnects, so a photo job that arrives before the first advertisement waits for
+it. The existing storage job sends one photo to the configured vision server.
+Choose a server you trust. Model listing, photo retrieval and vision requests
+share one 180-second limit and reject redirects. Provider errors return a code and, when
 available, a numeric HTTP status. They exclude model inputs and photo URLs.
 A vision answer must be a single JSON object within the 256 KiB result limit.
 Tool calls are refused. The Backend still checks the task-specific schema.
@@ -346,7 +348,8 @@ why as that call's tool error. A round with valid calls returns only those, and
 the refused calls rejoin the round, with their errors, when a later job of the
 turn replays it. The notes expire after an hour or when the connection ends.
 Replays must match the model, offered tools, preceding conversation and
-returned message. A round with no valid call is
+returned message. JSON spelling may differ, and the editor's closing message of
+current observations may change. A round with no valid call is
 answered with its errors and asked again, at most twice, before the job fails
 with `CHAT_INVALID_TOOL_CALL`.
 A completion that stops at `maxTokens` (`finish_reason: "length"`) fails with

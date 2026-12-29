@@ -105,6 +105,7 @@ func TestPairedVisionBoundaries(t *testing.T) {
 		{"unknown-action", "job.assign", map[string]any{"tools": []any{}}},
 		{"override", "job.assign", map[string]any{"apiKey": "private-fixture-key"}},
 		{"other-model", "job.assign", map[string]any{"model": "fixture-chat:7b"}},
+		{"malformed", "job.assign", map[string]any{"files": "private-fixture"}},
 	} {
 		if reply := send(bad.id, bad.kind, "/photo", bad.params); reply.Type != "job.result" || reply.OK || reply.Error == "" {
 			t.Fatalf("accepted %s", bad.id)
@@ -114,14 +115,14 @@ func TestPairedVisionBoundaries(t *testing.T) {
 		t.Fatal("unsupported job made a request")
 	}
 	for _, run := range []struct{ id, kind, path, want string }{
-		{"download", "job.assign", "/failed", "VISION_IMAGE_UNAVAILABLE"},
-		{"download-redirect", "job.assign", "/redirect", "VISION_IMAGE_UNAVAILABLE"},
+		{"download", "job.assign", "/failed", "VISION_IMAGE_UNAVAILABLE: the photo could not be downloaded"},
+		{"download-redirect", "job.assign", "/redirect", "VISION_IMAGE_UNAVAILABLE: the photo could not be downloaded"},
 		{"error", "job.assign", "/photo", "VISION_BACKEND_UNAVAILABLE: status 422"},
 		{"redirect", "job.assign", "/photo", "VISION_BACKEND_UNAVAILABLE: status 307"},
-		{"wait", "job.assign", "/photo", "VISION_CANCELLED"},
+		{"wait", "job.assign", "/photo", visionCancelled},
 		{"ok", "job.assign", "/photo", ""},
 		{"legacy", "LLM_VISION", "/photo", ""},
-		{"wait-revoked", "job.assign", "/photo", "VISION_CANCELLED"},
+		{"wait-revoked", "job.assign", "/photo", visionCancelled},
 	} {
 		if send(run.id, run.kind, run.path, nil).Type != "job.accept" {
 			t.Fatalf("assignment %s failed", run.id)
@@ -158,6 +159,80 @@ func TestPairedVisionBoundaries(t *testing.T) {
 	}
 	if calls.Load() != 6 || downloads.Load() != 8 || redirects.Load() != 0 {
 		t.Fatal("unexpected retry or redirect")
+	}
+}
+
+// On reconnect the backend assigns queued photos before it sends config. They
+// wait for the first advertisement, stay cancellable and are then judged by it.
+func TestPhotoAssignedBeforeConfigWaitsForAdvertisement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() {
+		log.SetOutput(old)
+		for _, private := range []string{"synthetic-device", "/compute/ws", "private-fixture"} {
+			if strings.Contains(logs.String(), private) {
+				t.Errorf("%q in log", private)
+			}
+		}
+	})
+	var calls, downloads atomic.Int32
+	image := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloads.Add(1)
+		io.WriteString(w, "test image")
+	}))
+	t.Cleanup(image.Close)
+	model := chatModelServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"choices":[{"message":{"content":"{\"cells\":[]}"}}]}`)
+	})
+	paired := connectPairedChat(t, ctx, model.URL+"/v1", "", 0)
+	conn := paired.Conn
+	readComputeReply(t, ctx, conn)
+	write := func(frame map[string]any) {
+		t.Helper()
+		if err := wsjson.Write(ctx, conn, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assign := func(id string) {
+		t.Helper()
+		write(map[string]any{"type": "job.assign", "jobType": "LLM_VISION", "jobId": id, "payload": map[string]any{
+			"model": "fixture-vision:4b", "prompt": "private-fixture",
+			"files":          []any{map[string]string{"url": image.URL, "mediaType": "image/webp"}},
+			"responseSchema": map[string]string{"type": "object"}}})
+	}
+	for _, installed := range []bool{true, false} {
+		conn.CloseNow()
+		select {
+		case conn = <-paired.Connections:
+		case <-ctx.Done():
+			t.Fatal("agent did not reconnect")
+		}
+		t.Cleanup(func() { conn.CloseNow() })
+		assign("cancelled")
+		write(map[string]any{"type": "job.cancel", "jobId": "cancelled"})
+		if reply := readComputeReply(t, ctx, conn); reply.JobID != "cancelled" || reply.Error != visionCancelled {
+			t.Fatalf("waiting photo was not cancelled: %+v", reply)
+		}
+		assign("queued")
+		models := []string{"fixture-vision:4b"}
+		if !installed {
+			models = []string{"fixture-not-installed"}
+		}
+		write(map[string]any{"type": "config", "visionModels": models})
+		if reply := readComputeReply(t, ctx, conn); reply.Type != "capabilities" {
+			t.Fatalf("queued photo ran or failed before the advertisement: %+v", reply)
+		}
+		reply := readChatResult(t, ctx, conn, "queued")
+		if installed && !reply.OK || !installed && reply.Error != visionModelUnavailable {
+			t.Fatalf("installed=%v: wrong queued photo result: %+v", installed, reply)
+		}
+	}
+	if calls.Load() != 1 || downloads.Load() != 1 {
+		t.Fatalf("want one photo request, got %d model calls and %d downloads", calls.Load(), downloads.Load())
 	}
 }
 

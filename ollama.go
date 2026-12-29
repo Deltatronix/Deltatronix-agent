@@ -212,16 +212,16 @@ func chat(ctx context.Context, model, prompt string, imageURIs []string, respons
 	const invalid = "VISION_INVALID_RESPONSE: expected a single structured answer"
 	data, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, errors.New("VISION_INVALID_REQUEST")
+		return nil, errors.New(visionInvalidRequest)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, llmBase+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return nil, errors.New("VISION_BACKEND_UNAVAILABLE")
+		return nil, errors.New("VISION_BACKEND_UNAVAILABLE: check the local model server")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := visionHTTP.Do(req)
 	if err != nil {
-		return nil, errors.New("VISION_BACKEND_UNAVAILABLE")
+		return nil, errors.New("VISION_BACKEND_UNAVAILABLE: check the local model server")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
