@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
-	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,10 +25,30 @@ import (
 // It's a var (not const) so loadLLMBase and tests can point it elsewhere.
 var llmBase = defaultBackendURL
 
+// Only send model inputs to the configured endpoint: no redirect and no
+// environment proxy, also for a model server on another machine.
+var visionHTTP = directHTTP(nil)
+
+// apiHTTP reaches Deltatronix and its photo host. An environment proxy may
+// tunnel HTTPS, which hides the bytes from it, and never carries plain HTTP.
+var apiHTTP = directHTTP(func(r *http.Request) (*url.URL, error) {
+	if r.URL.Scheme != "https" {
+		return nil, nil
+	}
+	return http.ProxyFromEnvironment(r)
+})
+
+func directHTTP(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = proxy
+	transport.DisableCompression = true // a size limit counts the bytes that were sent
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
 // probeModels returns the model ids the server has loaded, or an error if the
 // server is unreachable. Uses the OpenAI-compatible GET /v1/models.
 func probeModels(ctx context.Context) ([]string, error) {
-	return probeModelsAt(ctx, llmBase, http.DefaultClient)
+	return probeModelsAt(ctx, llmBase, visionHTTP)
 }
 
 func probeModelsAt(ctx context.Context, base string, client *http.Client) ([]string, error) {
@@ -204,43 +224,51 @@ func chat(ctx context.Context, model, prompt string, imageURIs []string, respons
 			},
 		}
 	}
+	const invalid = "VISION_INVALID_RESPONSE: expected a single structured answer"
 	data, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(visionInvalidRequest)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, llmBase+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("VISION_BACKEND_UNAVAILABLE: check the local model server")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := visionHTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("VISION_BACKEND_UNAVAILABLE: check the local model server")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("POST %s/chat/completions: %s: %s", llmBase, resp.Status, strings.TrimSpace(string(msg)))
+		// Providers can echo prompts, private URLs and configuration in errors.
+		return nil, fmt.Errorf("VISION_BACKEND_UNAVAILABLE: status %d", resp.StatusCode)
 	}
 	var out struct {
 		Choices []struct {
+			Finish  string `json:"finish_reason"`
 			Message struct {
-				Content string `json:"content"`
+				Role         string            `json:"role"`
+				Content      string            `json:"content"`
+				ToolCalls    []json.RawMessage `json:"tool_calls"`
+				FunctionCall json.RawMessage   `json:"function_call"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+	body, err := readChatBytes(resp.Body, 1<<20)
+	if err != nil || checkChatJSON(body) != nil || json.Unmarshal(body, &out) != nil || len(out.Choices) != 1 {
+		return nil, errors.New(invalid)
 	}
-	if len(out.Choices) == 0 {
-		return nil, fmt.Errorf("chat reply had no choices")
+	answer := out.Choices[0].Message
+	result := []byte(answer.Content)
+	var object map[string]json.RawMessage
+	// The gateway accepts at most 256 KiB of job output. Domain schema
+	// validation at the Backend is still required before adopting the answer.
+	if (answer.Role != "" && answer.Role != "assistant") || (out.Choices[0].Finish != "" && out.Choices[0].Finish != "stop") ||
+		len(answer.ToolCalls) > 0 || (len(answer.FunctionCall) > 0 && string(answer.FunctionCall) != "null") ||
+		len(result) > 256<<10 || decodeChatJSON(result, &object) != nil || object == nil {
+		return nil, errors.New(invalid)
 	}
-	// With response_format set, content is a JSON document — validate before returning.
-	var parsed json.RawMessage
-	if err := json.Unmarshal([]byte(out.Choices[0].Message.Content), &parsed); err != nil {
-		return nil, fmt.Errorf("model reply was not valid JSON: %w", err)
-	}
-	return parsed, nil
+	return result, nil
 }
 
 // printLLMHint tells the user how to reach a local LLM server. It assumes the
@@ -255,7 +283,7 @@ func printLLMHint(acceptable []string) {
 	default:
 		install = "curl -fsSL https://ollama.com/install.sh | sh"
 	}
-	fmt.Println("No LLM server is reachable at " + llmBase + ".")
+	fmt.Println("The configured LLM server is unavailable.")
 	fmt.Println("  Install Ollama:  " + install)
 	if len(acceptable) > 0 {
 		fmt.Println("  Then pull a vision model:  ollama pull " + acceptable[0])

@@ -18,6 +18,13 @@ type nativeFile struct {
 	Hash string `json:"hash"`
 	Size int64  `json:"size"`
 	URL  string `json:"url"`
+	// A leased job names its bytes by position and describes how they are stored.
+	Input  *int          `json:"input,omitempty"`
+	Stored *nativeStored `json:"stored,omitempty"`
+}
+type nativeStored struct {
+	Size     int64  `json:"size"`
+	Encoding string `json:"encoding"`
 }
 type nativePayload struct {
 	ContractVersion int                    `json:"contractVersion"`
@@ -44,6 +51,7 @@ type nativePayload struct {
 	Runtime struct {
 		ArtifactID  string `json:"artifactId"`
 		ManifestURL string `json:"manifestUrl"`
+		ArchiveURL  string `json:"archiveUrl,omitempty"` // leased jobs only
 	} `json:"runtime"`
 }
 
@@ -145,15 +153,9 @@ func installNativeRuntime(ctx context.Context, cfg Config, p *nativePayload, des
 	if err != nil {
 		return err
 	}
-	if _, err := verifyNativeManifest(data); err != nil {
+	m, err := signedNativeManifest(data, p.Runtime.ArtifactID)
+	if err != nil {
 		return err
-	}
-	var m nativeManifest
-	if err := json.Unmarshal(data, &m); err != nil {
-		return err
-	}
-	if m.SchemaVersion != 1 || m.ArtifactID != p.Runtime.ArtifactID || m.Platform != "linux-arm64" || m.Executable.Name != "shape-native" || m.Wasm.Name != "replicad_single.wasm" || m.Archive.Size <= 0 || m.Archive.Size > 128<<20 || !nativeHashPattern.MatchString(m.Archive.SHA256) {
-		return errors.New("invalid native runtime manifest")
 	}
 	archiveURL := nativeAPIURL(cfg, "/compute/shape-runtime/"+p.Runtime.ArtifactID+"/archive")
 	if m.Archive.URL != archiveURL && m.Archive.URL != "/compute/shape-runtime/"+p.Runtime.ArtifactID+"/archive" {
@@ -163,6 +165,26 @@ func installNativeRuntime(ctx context.Context, cfg Config, p *nativePayload, des
 	if err != nil {
 		return err
 	}
+	return unpackNativeRuntime(archive, m, dest)
+}
+
+func signedNativeManifest(data []byte, artifactID string) (nativeManifest, error) {
+	var m nativeManifest
+	if _, err := verifyNativeManifest(data); err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, err
+	}
+	if m.SchemaVersion != 1 || m.ArtifactID != artifactID || m.Platform != "linux-arm64" || m.Executable.Name != "shape-native" || m.Wasm.Name != "replicad_single.wasm" || m.Archive.Size <= 0 || m.Archive.Size > 128<<20 || !nativeHashPattern.MatchString(m.Archive.SHA256) {
+		return m, errors.New("invalid native runtime manifest")
+	}
+	return m, nil
+}
+
+// unpackNativeRuntime checks the archive and both executables against the signed
+// manifest on every use, also when the archive comes from this computer.
+func unpackNativeRuntime(archive []byte, m nativeManifest, dest string) error {
 	if int64(len(archive)) != m.Archive.Size || hashNative(archive) != m.Archive.SHA256 {
 		return errors.New("native archive hash/size mismatch")
 	}
@@ -296,87 +318,18 @@ func (a *agent) runNativeJob(jobID string, p *nativePayload) {
 	a.mu.Unlock()
 	a.send(map[string]any{"type": "job.accept", "jobId": jobID, "leaseId": p.Lease.ID})
 	go a.renewNativeLease(ctx, jobID, p.Lease.ID, cancel)
-	dir, err := os.MkdirTemp("", "dtx-native-")
+	result, clean, err := executeNative(ctx, a.cfg.AgentID, jobID, p, nativeTransfer{
+		fetchTime: 30 * time.Second,
+		runtime:   func(ctx context.Context, dest string) error { return installNativeRuntime(ctx, a.cfg, p, dest) },
+		input:     fetchNativeInput,
+		output: func(ctx context.Context, dir string, file, _, _ map[string]any) (map[string]any, error) {
+			return a.uploadNativeOutput(ctx, jobID, p, dir, file)
+		},
+	})
+	cleanupVerified = clean
 	if err != nil {
 		fail(err)
 		return
-	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			cleanupVerified = false
-		}
-	}()
-	input := filepath.Join(dir, "input")
-	output := filepath.Join(dir, "output")
-	runtimeDir := filepath.Join(dir, "runtime")
-	for _, path := range []string{input, output, runtimeDir, filepath.Join(input, "assets"), filepath.Join(input, "sources")} {
-		if err := os.MkdirAll(path, 0755); err != nil {
-			fail(err)
-			return
-		}
-		if err := os.Chmod(path, 0755); err != nil {
-			fail(err)
-			return
-		}
-	}
-	// Only the unprivileged child can write its two explicitly permitted files.
-	if err := os.Chmod(output, 0777); err != nil {
-		fail(err)
-		return
-	}
-	startupCtx, startupCancel := context.WithTimeout(ctx, 30*time.Second)
-	defer startupCancel()
-	if err := installNativeRuntime(startupCtx, a.cfg, p, runtimeDir); err != nil {
-		fail(err)
-		return
-	}
-	if err := fetchNativeInput(startupCtx, p.Document, filepath.Join(input, "document.json")); err != nil {
-		fail(err)
-		return
-	}
-	for _, file := range p.Assets {
-		if err := fetchNativeInput(startupCtx, file, filepath.Join(input, "assets", file.Hash)); err != nil {
-			fail(err)
-			return
-		}
-	}
-	if err := stageNativeSources(startupCtx, p, input); err != nil {
-		fail(err)
-		return
-	}
-	if err := writeNativeJobManifest(input, p); err != nil {
-		fail(err)
-		return
-	}
-	if err := startupCtx.Err(); err != nil {
-		fail(err)
-		return
-	}
-	startupCancel()
-	stdout, stderr, receipt, err := runNativeContainer(ctx, "dtx-shape-"+hashNative([]byte(a.cfg.AgentID))[:12]+"-"+hashNative([]byte(jobID))[:12], runtimeDir, input, output, p.RequestID, p.ContractVersion)
-	cleanupVerified = receipt != nil && receipt["cleanupVerified"] == true
-	if err != nil {
-		fail(err)
-		return
-	}
-	receipt["stdoutBytes"] = len(stdout)
-	receipt["stderrBytes"] = len(stderr)
-	result, err := verifyNativeOutput(stdout, p, output)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	var outputReceipt any
-	if file, ok := result["file"].(map[string]any); ok && file != nil {
-		receipt, err := a.uploadNativeOutput(ctx, jobID, p, output, file)
-		if err != nil {
-			fail(err)
-			return
-		}
-		outputReceipt = receipt
 	}
 	a.mu.Lock()
 	lease := a.nativeLeases[jobID]
@@ -385,13 +338,102 @@ func (a *agent) runNativeJob(jobID string, p *nativePayload) {
 	if ctx.Err() != nil || !valid {
 		return
 	}
-	frame, err := nativeResultFrame(jobID, p, result, receipt, outputReceipt)
+	frame, err := nativeResultFrame(jobID, p, result.summary, result.receipt, result.output)
 	if err != nil {
 		fail(err)
 		return
 	}
 
 	finalFrame = frame
+}
+
+// nativeTransfer moves the bytes of one native job. The older protocol and the
+// leased one differ only here.
+type nativeTransfer struct {
+	fetchTime time.Duration
+	runtime   func(ctx context.Context, dest string) error
+	input     func(ctx context.Context, f nativeFile, dest string) error
+	output    func(ctx context.Context, dir string, file, summary, receipt map[string]any) (map[string]any, error)
+}
+
+type nativeOutcome struct {
+	summary, receipt map[string]any
+	output           any
+}
+
+// executeNative stages, runs and verifies one job in a private folder. clean says
+// that neither a container nor a private file is left behind.
+func executeNative(ctx context.Context, agentID, jobID string, p *nativePayload, transfer nativeTransfer) (done nativeOutcome, clean bool, err error) {
+	clean = true
+	dir, err := os.MkdirTemp("", "dtx-native-")
+	if err != nil {
+		return done, clean, err
+	}
+	defer func() {
+		if os.RemoveAll(dir) != nil {
+			clean = false
+		}
+	}()
+	input := filepath.Join(dir, "input")
+	output := filepath.Join(dir, "output")
+	runtimeDir := filepath.Join(dir, "runtime")
+	for _, path := range []string{input, output, runtimeDir, filepath.Join(input, "assets"), filepath.Join(input, "sources")} {
+		if err := os.MkdirAll(path, 0755); err != nil {
+			return done, clean, err
+		}
+		if err := os.Chmod(path, 0755); err != nil {
+			return done, clean, err
+		}
+	}
+	// Only the unprivileged child can write its two explicitly permitted files.
+	if err := os.Chmod(output, 0777); err != nil {
+		return done, clean, err
+	}
+	startupCtx, startupCancel := context.WithTimeout(ctx, transfer.fetchTime)
+	defer startupCancel()
+	if err := transfer.runtime(startupCtx, runtimeDir); err != nil {
+		return done, clean, err
+	}
+	if err := transfer.input(startupCtx, p.Document, filepath.Join(input, "document.json")); err != nil {
+		return done, clean, err
+	}
+	for _, file := range p.Assets {
+		if err := transfer.input(startupCtx, file, filepath.Join(input, "assets", file.Hash)); err != nil {
+			return done, clean, err
+		}
+	}
+	if err := stageNativeSources(startupCtx, p, input); err != nil {
+		return done, clean, err
+	}
+	if err := writeNativeJobManifest(input, p); err != nil {
+		return done, clean, err
+	}
+	if err := startupCtx.Err(); err != nil {
+		return done, clean, err
+	}
+	startupCancel()
+	stdout, stderr, receipt, err := runNativeContainer(ctx, "dtx-shape-"+hashNative([]byte(agentID))[:12]+"-"+hashNative([]byte(jobID))[:12], runtimeDir, input, output, p.RequestID, p.ContractVersion)
+	clean = receipt != nil && receipt["cleanupVerified"] == true
+	if err != nil {
+		return done, clean, err
+	}
+	receipt["stdoutBytes"] = len(stdout)
+	receipt["stderrBytes"] = len(stderr)
+	summary, err := verifyNativeOutput(stdout, p, output)
+	if err != nil {
+		return done, clean, err
+	}
+	if err := ctx.Err(); err != nil {
+		return done, clean, err
+	}
+	var sent any
+	if file, ok := summary["file"].(map[string]any); ok && file != nil {
+		sent, err = transfer.output(ctx, output, file, summary, receipt)
+		if err != nil {
+			return done, clean, err
+		}
+	}
+	return nativeOutcome{summary, receipt, sent}, clean, nil
 }
 
 type nativeLease struct {
@@ -606,9 +648,13 @@ func boundedNativeError(err error) string {
 	return s
 }
 
-func nativeResultFrame(jobID string, p *nativePayload, summary, receipt map[string]any, output any) (map[string]any, error) {
+func nativeResult(p *nativePayload, summary, receipt map[string]any, output any) map[string]any {
 	receipt["artifactId"] = p.Runtime.ArtifactID
-	frame := map[string]any{"type": "job.result", "jobId": jobID, "leaseId": p.Lease.ID, "ok": true, "result": map[string]any{"schemaVersion": 1, "summary": summary, "receipt": receipt, "output": output}}
+	return map[string]any{"schemaVersion": 1, "summary": summary, "receipt": receipt, "output": output}
+}
+
+func nativeResultFrame(jobID string, p *nativePayload, summary, receipt map[string]any, output any) (map[string]any, error) {
+	frame := map[string]any{"type": "job.result", "jobId": jobID, "leaseId": p.Lease.ID, "ok": true, "result": nativeResult(p, summary, receipt, output)}
 	encoded, err := json.Marshal(frame)
 	if err != nil {
 		return nil, err

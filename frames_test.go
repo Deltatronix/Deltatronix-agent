@@ -41,7 +41,7 @@ func TestRouteAssignClean(t *testing.T) {
 
 // The spec lists job.assign fields as { jobId, type, payload } — a duplicate
 // `type` key. Go keeps the last, clobbering the envelope type; routeFrame must
-// still classify it as an assignment via payload-presence.
+// still classify it as an assignment.
 func TestRouteAssignDuplicateType(t *testing.T) {
 	raw := `{"type":"job.assign","jobId":"j3","type":"LLM_VISION","payload":{"model":"m","prompt":"p","files":[],"responseSchema":{}}}`
 	var f Frame

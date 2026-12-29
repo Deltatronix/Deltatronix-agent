@@ -283,19 +283,25 @@ func restartHeadless(exe string) error {
 
 // jobSlot names the live connection, whose one-job-at-a-time slot an update
 // takes so no job starts while the binary is swapped and the process restarts.
+// desk holds the leased job, which can outlive its connection.
 var jobSlot struct {
 	sync.Mutex
-	a *agent
+	a    *agent
+	desk *leaseDesk
 }
 
 // claimIdleJobSlot takes the job slot if no job is running. The caller holds it
 // until release, or for good once the process restarts.
 func claimIdleJobSlot() (release func(), ok bool) {
 	jobSlot.Lock()
-	a := jobSlot.a
+	a, desk := jobSlot.a, jobSlot.desk
+	if a == nil && desk.holding() {
+		jobSlot.Unlock()
+		return nil, false
+	}
 	if a != nil {
 		a.mu.Lock()
-		if a.busy {
+		if a.busy || desk.holding() {
 			a.mu.Unlock()
 			jobSlot.Unlock()
 			return nil, false

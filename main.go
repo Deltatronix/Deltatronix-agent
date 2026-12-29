@@ -230,20 +230,21 @@ func revokeAgent(ctx context.Context, cfg Config) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	url := strings.TrimRight(cfg.APIURL, "/") + "/compute/agents/" + cfg.AgentID
+	// The caller logs these errors. Raw ones name the agent URL or quote the server.
+	failed := errors.New("revoke request failed")
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, url, nil)
 	if err != nil {
-		return err
+		return failed
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.AgentToken)
 	req.Header.Set("X-Requested-With", "dtx-agent")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("contacting %s: %w", url, err)
+		return failed
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("revoke failed (%s): %s", resp.Status, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("revoke failed with HTTP status %d", resp.StatusCode)
 	}
 	return nil
 }

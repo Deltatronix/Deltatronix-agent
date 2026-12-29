@@ -240,6 +240,9 @@ func runPackHTTPFixture(ctx context.Context, args []string, out io.Writer) error
 	if err != nil {
 		return errors.New("isolated fixture pairing unavailable")
 	}
+	if cfg.Leased {
+		return errors.New("this pairing uses leased jobs, which do not include Pack")
+	}
 	base, err := packFixtureBase(cfg, *approvedAPI)
 	if err != nil {
 		return err

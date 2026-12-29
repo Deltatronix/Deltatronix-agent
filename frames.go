@@ -9,8 +9,8 @@ import (
 // `{ "type": "<name>", ...fields }`. `job.assign` nominally carries both an
 // envelope `type` ("job.assign") and a job `type` field — a duplicate JSON key.
 // Go's decoder keeps the last value, so on such a frame `Type` may end up as the
-// job type rather than "job.assign"; routeFrame handles that by falling back to
-// payload-presence. See README "Contract notes".
+// job type rather than "job.assign"; routeFrame accepts just this legacy
+// LLM_VISION spelling in addition to the current assignment envelope.
 type Frame struct {
 	Type         string         `json:"type"`
 	VisionModels []string       `json:"visionModels"`
@@ -42,18 +42,14 @@ const (
 )
 
 // routeFrame decides what a frame means, robust to the job.assign duplicate-key
-// collision: a config or job.cancel frame never carries a payload, so any frame
-// that does — regardless of what its `type` decoded to — is a job assignment.
+// collision. Payload presence by itself never authorizes model inference.
 func routeFrame(f Frame) frameKind {
 	switch f.Type {
 	case "config":
 		return kindConfig
 	case "job.cancel":
 		return kindCancel
-	case "job.assign":
-		return kindAssign
-	}
-	if f.Payload != nil {
+	case "job.assign", "LLM_VISION":
 		return kindAssign
 	}
 	return kindUnknown
