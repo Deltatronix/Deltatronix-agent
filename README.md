@@ -446,6 +446,10 @@ Run the tests with:
 go test ./...
 ```
 
+[`scripts/joint-budget.mjs`](docs/joint-budget.md) drives one paired job for the
+joint checks of Home. Its own tests need Node:
+`node --test scripts/joint-budget.test.mjs`.
+
 The [`Dockerfile`](Dockerfile) builds a headless container. Mount your paired
 `config.json` and your `llm.txt` in `/home/nonroot/.config/dtx-agent/`. Set
 `backend_url` to a model server address the container can reach; inside a

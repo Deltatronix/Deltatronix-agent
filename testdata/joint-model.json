@@ -1,0 +1,30 @@
+{
+  "request": {
+    "model": "joint-synthetic",
+    "messages": [{ "role": "user", "content": "Synthetic joint check. Answer with one word." }],
+    "tools": [],
+    "maxTokens": 16
+  },
+  "probe": {
+    "model": "joint-synthetic",
+    "choices": [
+      {
+        "index": 0,
+        "finish_reason": "tool_calls",
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            { "id": "joint_probe", "type": "function", "function": { "name": "dtx_probe", "arguments": "{\"ok\":true}" } }
+          ]
+        }
+      }
+    ],
+    "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+  },
+  "answer": {
+    "model": "joint-synthetic",
+    "choices": [{ "index": 0, "finish_reason": "stop", "message": { "role": "assistant", "content": "done" } }],
+    "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+  }
+}
