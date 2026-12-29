@@ -190,3 +190,35 @@ func TestPairedChatSlowModelIsALocalTimeout(t *testing.T) {
 		t.Fatalf("want CHAT_LOCAL_TIMEOUT, got ok=%v error=%q", reply.OK, reply.Error)
 	}
 }
+
+func TestRefusalsStayOnPairedConnectionAndExactHistory(t *testing.T) {
+	var connection, other agent
+	p := chatPayload{Model: "model", Messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"private-fixture"`)}}}
+	answer := chatMessage{Role: "assistant", Content: json.RawMessage("null"), ToolCalls: []chatToolCall{{ID: "reused"}}}
+	connection.keepRefusedCalls(p, answer, []chatToolCall{{ID: "bad"}}, []chatMessage{toolText("bad", "Not run: private-fixture")})
+	next := p
+	next.Messages = append(next.Messages, answer)
+	if len(toolErrorsIn(connection.withRefusedCalls(next))) != 1 {
+		t.Fatal("missing same-turn refusal")
+	}
+	if len(toolErrorsIn(other.withRefusedCalls(next))) != 0 {
+		t.Fatal("refusal survived a different connection")
+	}
+	changed := next
+	changed.Messages = []chatMessage{{Role: "user", Content: json.RawMessage(`"other"`)}, answer}
+	if len(toolErrorsIn(connection.withRefusedCalls(changed))) != 0 {
+		t.Fatal("call ID crossed unrelated histories")
+	}
+	changed = next
+	changed.Tools = []chatTool{{Type: "function"}}
+	if len(toolErrorsIn(connection.withRefusedCalls(changed))) != 0 {
+		t.Fatal("call ID crossed different tool permissions")
+	}
+	key := roundKey(p, answer)
+	expired := connection.refusals[key]
+	expired.expiresAt = time.Now().Add(-time.Second)
+	connection.refusals[key] = expired
+	if len(toolErrorsIn(connection.withRefusedCalls(next))) != 0 || len(connection.refusals) != 0 {
+		t.Fatal("expired refusal replayed")
+	}
+}

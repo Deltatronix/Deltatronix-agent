@@ -39,7 +39,6 @@ func cmdRun(headless bool) error {
 	settings := loadLLMSettings()
 	setupLogging(settings)
 	llmBase = settings.BackendURL
-	log.Printf("LLM backend: %s", llmBase)
 
 	if !headless && !noDisplay() {
 		return runGUI() // opens the window; owns the connect loop; blocks until Quit
@@ -149,6 +148,7 @@ type agent struct {
 
 	mu             sync.Mutex
 	visionModels   []string
+	visionJobID    string
 	configRevision uint64
 	configured     bool
 	advertised     bool    // whether a capabilities frame has been sent this connection
@@ -162,6 +162,7 @@ type agent struct {
 	nativeCap      bool
 	nativeReady    bool
 	jobs           map[string]context.CancelFunc
+	refusals       map[[sha256.Size]byte]refusedRound // owned by the single active chat job
 
 	packRegistration *runnerRegistration
 	packRegistered   bool
@@ -348,8 +349,20 @@ func (a *agent) dispatch(data []byte) {
 	case kindCancel:
 		a.cancelJob(f.JobID)
 	case kindAssign:
-		a.runJob(f.JobID, f.Payload, nil)
+		// Strictly decode only the vision payload. This also supports the
+		// older assignment spelling without accepting unknown model actions.
+		var payload VisionPayload
+		if !validChatName(f.JobID, 128) || decodeChatJSON(native.Payload, &payload) != nil ||
+			!validChatName(payload.Model, 200) || payload.Prompt == "" || len(payload.Files) != 1 ||
+			len(payload.ResponseSchema) == 0 {
+			reject("VISION_INVALID_REQUEST")
+			return
+		}
+		a.runJob(f.JobID, &payload, nil)
 	default:
+		if f.Payload != nil {
+			reject("UNSUPPORTED_JOB_TYPE")
+		}
 		log.Printf("ignoring unknown compute frame")
 	}
 }
@@ -357,6 +370,10 @@ func (a *agent) dispatch(data []byte) {
 func (a *agent) onConfig(visionModels []string) {
 	a.mu.Lock()
 	firstConfig := !a.configured
+	if !slices.Equal(a.visionModels, visionModels) && a.visionJobID != "" {
+		// A previous vision capability no longer grants this job execution.
+		a.jobs[a.visionJobID]()
+	}
 	a.visionModels = visionModels
 	a.configRevision++
 	a.configured = true
@@ -420,7 +437,7 @@ func (a *agent) probeAndAdvertise() {
 			ratio, err := probeLocalChat(probeCtx, a.settings, listed)
 			hasChat, bytesPerToken = err == nil, ratio
 			if err != nil {
-				log.Printf("local chat unavailable for %s: %v", a.settings.ChatModel, err)
+				log.Printf("local chat probe failed")
 			}
 		}
 	}
@@ -520,6 +537,11 @@ func (a *agent) cancelJob(jobID string) {
 // to the read loop, so an immediately following job.cancel cannot miss the job.
 func (a *agent) runJob(jobID string, p *VisionPayload, chatJob *chatAssignment) {
 	a.mu.Lock()
+	if chatJob == nil && (!a.advertised || !a.lastCap || p == nil || !slices.Contains(a.visionModels, p.Model)) {
+		a.mu.Unlock()
+		a.send(resultFrame(jobID, nil, "VISION_MODEL_UNAVAILABLE"))
+		return
+	}
 	if chatJob != nil && !a.advertised {
 		// The backend restores llm.chat on reconnect, before this connection's
 		// tool probe (up to chatTimeout) has answered.
@@ -547,6 +569,9 @@ func (a *agent) runJob(jobID string, p *VisionPayload, chatJob *chatAssignment) 
 	a.busy = true
 	jctx, cancel := context.WithCancel(a.ctx)
 	a.jobs[jobID] = cancel
+	if chatJob == nil {
+		a.visionJobID = jobID
+	}
 	a.mu.Unlock()
 	a.launchJob(func() { a.executeJob(jobID, p, chatJob, jctx, cancel) })
 }
@@ -561,6 +586,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 			cancel()
 			a.busy = false
 			delete(a.jobs, jobID)
+			a.visionJobID = ""
 			a.mu.Unlock()
 		})
 		return terminalErr
@@ -577,7 +603,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 		if err != nil || !slices.Contains(installed, chatJob.Payload.Model) {
 			err = errors.New("CHAT_MODEL_UNAVAILABLE: selected model is no longer installed")
 		} else {
-			result, err = runLocalChat(ctx, a.settings, chatJob.Payload)
+			result, err = a.runLocalChat(ctx, chatJob.Payload)
 		}
 		// Completion and job.cancel share the same transition under a.mu.
 		terminalErr := finish(ctx)
@@ -596,28 +622,32 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 		}
 		return
 	}
-	log.Printf("vision job accepted")
-
-	// The server names its preferred model blind; substitute what's installed.
-	if p != nil {
-		a.mu.Lock()
-		acceptable := a.visionModels
-		a.mu.Unlock()
-		if installed, probeErr := probeModels(jctx); probeErr == nil {
-			if picked := pickModel(p.Model, installed, acceptable); picked != p.Model {
-				log.Printf("job %s: model %q not installed, running %q", jobID, p.Model, picked)
-				p.Model = picked
-			}
-		}
+	ctx, stop := context.WithTimeout(jctx, chatTimeout)
+	defer stop()
+	a.mu.Lock()
+	acceptable := a.visionModels
+	a.mu.Unlock()
+	installed, probeErr := probeModels(ctx)
+	var result json.RawMessage
+	var err error
+	if probeErr != nil || !slices.Contains(acceptable, p.Model) || !hasVisionModel(installed, acceptable) {
+		err = errors.New("VISION_MODEL_UNAVAILABLE")
+	} else {
+		p.Model = pickModel(p.Model, installed, acceptable)
+		result, err = doVision(ctx, p)
 	}
-
-	result, err := doVision(jctx, p)
+	// Serialize completion with job.cancel just as for tool chat. Never
+	// return raw provider or download errors in a result frame or a log.
+	switch finish(ctx) {
+	case context.Canceled:
+		err = errors.New("VISION_CANCELLED")
+	case context.DeadlineExceeded:
+		err = errors.New("VISION_LOCAL_TIMEOUT")
+	}
 	if err != nil {
-		log.Printf("job %s failed: %v", jobID, err)
 		a.send(resultFrame(jobID, nil, err.Error()))
 		return
 	}
-	log.Printf("job %s done", jobID)
 	a.send(resultFrame(jobID, result, ""))
 }
 
@@ -630,7 +660,7 @@ func doVision(ctx context.Context, p *VisionPayload) (json.RawMessage, error) {
 	for _, f := range p.Files {
 		b, err := download(ctx, f.URL)
 		if err != nil {
-			return nil, fmt.Errorf("download %s: %w", f.URL, err)
+			return nil, errors.New("VISION_IMAGE_UNAVAILABLE")
 		}
 		img := toOllamaImage(b)
 		uri := "data:" + http.DetectContentType(img) + ";base64," + base64.StdEncoding.EncodeToString(img)
@@ -644,7 +674,7 @@ func download(ctx context.Context, url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := visionHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}

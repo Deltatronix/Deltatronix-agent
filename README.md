@@ -284,7 +284,17 @@ Restart after editing. The GUI preserves these two keys when saving settings;
 edit them in the file. Empty model and zero cap disable chat. Missing, invalid,
 or uninstalled selections never pick another model. Chat accepts only loopback
 HTTP(S) `/v1` servers, disables HTTP proxies and rejects redirects. Existing
-vision model matching and substitution stay unchanged.
+vision model matching and substitution still work for installed models.
+
+Vision requires a fresh capability advertisement and a compatible installed
+model at dispatch. The existing storage job sends one photo to the configured
+vision server. Choose a server you trust. Model listing, photo retrieval and
+vision requests reject redirects. Provider errors return a code and, when
+available, a numeric HTTP status. They exclude model inputs and photo URLs.
+A vision answer must be a single JSON object within the 256 KiB result limit.
+Tool calls are refused. The Backend still checks the task-specific schema.
+Home creates avatars and project covers on the server. Pairing this companion
+does not authorize those actions or give it access to Connect AI credentials.
 
 The companion advertises `llm.chat` only after listing the selected installed
 model and receiving one valid scripted tool call from it. That probe runs real
@@ -292,7 +302,7 @@ inference, so it runs once per connection and again only after the selected
 model leaves and returns to the `/models` listing; the 60-second recheck only
 lists models. The probe allows 1,024 output tokens so a thinking model (for example
 `qwen3:8b`) can reason before its call. A failed probe leaves chat unavailable
-until the next connection and logs why. A chat job that arrives before this
+until the next connection and logs a generic failure. A chat job that arrives before this
 connection's probe has answered (the backend restores `llm.chat` on reconnect)
 fails with `CHAT_PROBE_PENDING`, so the editor asks the user to try again
 instead of reporting a lost model.
@@ -334,7 +344,9 @@ wrong type reach the browser, which returns a recoverable refusal to the model.
 A call that fails the companion's check does not fail the job: the model sees
 why as that call's tool error. A round with valid calls returns only those, and
 the refused calls rejoin the round, with their errors, when a later job of the
-turn replays it (kept in memory for one hour). A round with no valid call is
+turn replays it. The notes expire after an hour or when the connection ends.
+Replays must match the model, offered tools, preceding conversation and
+returned message. A round with no valid call is
 answered with its errors and asked again, at most twice, before the job fails
 with `CHAT_INVALID_TOOL_CALL`.
 A completion that stops at `maxTokens` (`finish_reason: "length"`) fails with
@@ -362,7 +374,7 @@ private reasoning fields are omitted. Raw messages, arguments and tokens are
 not logged.
 
 One shared slot handles vision and chat jobs. Cancellation, expiry, unpairing
-and connection loss abort in-flight chat HTTP requests. Accepted chat job IDs
+and connection loss abort in-flight model requests. Accepted chat job IDs
 remain blocked for one hour across reconnects under the same API URL, agent ID
 and pairing token. The process retains at most 4,096 tombstones and refuses new
 jobs when full, rather than evicting unexpired protection. This is process-local

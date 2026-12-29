@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -461,10 +461,11 @@ const invalidRoundRetries = 2
 // round with valid calls returns them, and its refused calls rejoin the round
 // when a later job of the turn replays it; a round with none is answered at
 // once and asked again.
-func runLocalChat(ctx context.Context, s LLMSettings, p chatPayload) (json.RawMessage, error) {
-	p.Messages = withRefusedCalls(p.Messages)
+func (a *agent) runLocalChat(ctx context.Context, input chatPayload) (json.RawMessage, error) {
+	p := input
+	p.Messages = a.withRefusedCalls(input)
 	for retry := 0; ; retry++ {
-		result, err := callLocalChat(ctx, s, p)
+		result, err := callLocalChat(ctx, a.settings, p)
 		if err != nil {
 			return nil, err
 		}
@@ -490,7 +491,6 @@ func runLocalChat(ctx context.Context, s LLMSettings, p chatPayload) (json.RawMe
 		case len(refused) == 0:
 		case len(valid) > 0:
 			message.ToolCalls = valid
-			keepRefusedCalls(valid, refused, refusals)
 		case retry < invalidRoundRetries:
 			p.Messages = append(slices.Clip(p.Messages), chatMessage{Role: "assistant", Content: message.Content, ToolCalls: refused})
 			p.Messages = append(p.Messages, refusals...)
@@ -501,6 +501,9 @@ func runLocalChat(ctx context.Context, s LLMSettings, p chatPayload) (json.RawMe
 		normalized, err := json.Marshal(result)
 		if err != nil || len(normalized) > 60<<10 {
 			return nil, errors.New("CHAT_RESPONSE_LIMIT: normalized completion exceeded 60 KiB")
+		}
+		if len(refused) > 0 && ctx.Err() == nil {
+			a.keepRefusedCalls(input, *message, refused, refusals)
 		}
 		return normalized, nil
 	}
@@ -525,16 +528,10 @@ func refusedStandIn(call chatToolCall) chatToolCall {
 	return stand
 }
 
-// refusedRounds keeps a mixed round's refused calls, under each of its valid
-// call ids, because the browser runs and replays only the valid calls. Chat
-// jobs of one turn never move device, so the next job of the turn lands here.
-// ponytail: in-memory and capped; a restart drops the notes, and the model
-// then simply does not see the old refusal again.
-var refusedRounds = struct {
-	sync.Mutex
-	byCall map[string]refusedRound
-}{byCall: map[string]refusedRound{}}
-
+// A mixed tool round is local to this paired connection. Call IDs alone
+// are model-generated and can repeat across unrelated conversations.
+// Match the exact offered tools, preceding history and returned assistant
+// message without retaining the user's text or the valid call arguments.
 type refusedRound struct {
 	calls     []chatToolCall
 	refusals  []chatMessage
@@ -543,40 +540,42 @@ type refusedRound struct {
 
 const refusedRoundsCap = 1024
 
-func keepRefusedCalls(valid, refused []chatToolCall, refusals []chatMessage) {
-	refusedRounds.Lock()
-	defer refusedRounds.Unlock()
-	now := time.Now()
-	for id, round := range refusedRounds.byCall {
-		if now.After(round.expiresAt) {
-			delete(refusedRounds.byCall, id)
-		}
+func roundKey(p chatPayload, answer chatMessage) [sha256.Size]byte {
+	// Both inputs were validated before admission.
+	data, _ := json.Marshal([]any{p.Model, p.Tools, p.Messages, answer})
+	return sha256.Sum256(data)
+}
+
+func (a *agent) keepRefusedCalls(p chatPayload, answer chatMessage, refused []chatToolCall, refusals []chatMessage) {
+	if a.refusals == nil {
+		a.refusals = make(map[[sha256.Size]byte]refusedRound)
 	}
-	round := refusedRound{calls: refused, refusals: refusals, expiresAt: now.Add(time.Hour)}
-	for _, call := range valid {
-		if len(refusedRounds.byCall) < refusedRoundsCap {
-			refusedRounds.byCall[call.ID] = round
-		}
+	if len(a.refusals) < refusedRoundsCap {
+		a.refusals[roundKey(p, answer)] = refusedRound{calls: refused, refusals: refusals, expiresAt: time.Now().Add(time.Hour)}
 	}
 }
 
-// withRefusedCalls puts each kept refusal back into the round it came from,
-// with its tool error right after the round.
-func withRefusedCalls(messages []chatMessage) []chatMessage {
-	refusedRounds.Lock()
-	defer refusedRounds.Unlock()
-	out := make([]chatMessage, 0, len(messages))
-	for _, m := range messages {
+func (a *agent) withRefusedCalls(p chatPayload) []chatMessage {
+	now := time.Now()
+	for key, round := range a.refusals {
+		if !now.Before(round.expiresAt) {
+			delete(a.refusals, key)
+		}
+	}
+	if len(a.refusals) == 0 {
+		return p.Messages
+	}
+	out := make([]chatMessage, 0, len(p.Messages))
+	for i, m := range p.Messages {
 		out = append(out, m)
-		if m.Role != "assistant" {
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
 			continue
 		}
-		for _, call := range m.ToolCalls {
-			if round, ok := refusedRounds.byCall[call.ID]; ok {
-				out[len(out)-1].ToolCalls = append(slices.Clip(m.ToolCalls), round.calls...)
-				out = append(out, round.refusals...)
-				break
-			}
+		previous := p
+		previous.Messages = p.Messages[:i]
+		if round, ok := a.refusals[roundKey(previous, m)]; ok {
+			out[len(out)-1].ToolCalls = append(slices.Clip(m.ToolCalls), round.calls...)
+			out = append(out, round.refusals...)
 		}
 	}
 	return out
