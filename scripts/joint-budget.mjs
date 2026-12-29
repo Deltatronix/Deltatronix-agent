@@ -26,6 +26,8 @@ export const operation = "compute.job"
 const ROOT = fileURLToPath(new URL("..", import.meta.url))
 const LOCAL = /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/
 const MINUTE = 60_000
+/** Nothing listens here. As a proxy it stops every HTTPS request, and Go skips it for 127.0.0.1. */
+const NOWHERE = "http://127.0.0.1:9"
 /** joint_budget_test.go runs the same job and answers through the real companion. */
 const joint = JSON.parse(
   readFileSync(join(ROOT, "testdata", "joint-model.json"), "utf8")
@@ -112,8 +114,10 @@ export async function measure(
   const remove = () =>
     rmSync(directory, { recursive: true, force: true, maxRetries: 3 })
   let client
+  const ending = new AbortController()
   // Home ends a stopped run with process.exit, which skips the cleanup below.
   const abandon = () => {
+    ending.abort() // a build or pairing that still runs
     client?.kill()
     remove()
   }
@@ -126,7 +130,7 @@ export async function measure(
     const answer = randomUUID()
     const model = await openModel(answer)
     undo.push(model.close)
-    client = await open({ api, directory, model: model.url })
+    client = await open({ api, directory, model: model.url, signal: ending.signal })
     undo.push(client.stop)
     const { code } = done(
       await ask("POST", "/compute/agents/pairing-codes"),
@@ -162,8 +166,11 @@ export async function measure(
       body: { agentId, ...joint.request },
     })
     if (reply.status >= 400) {
+      // A pause or a limit names its reason. After any other failure the job may even exist.
+      const reason = reply.body?.reason
+      if (typeof reason !== "string")
+        throw new Error(`The job got no clear answer: ${describe(reply)}`)
       assert.equal(model.jobs(), 0, "The companion worked on a refused job")
-      const reason = reply.body?.reason ?? null
       result = { accepted: false, status: reply.status, reason }
     } else {
       running = done(reply, "The job").job.id
@@ -270,8 +277,9 @@ async function run(what, file, args, options, input = "") {
 /**
  * Builds the companion of this checkout and gives it a profile inside `directory`.
  * Neither the build nor the companion sees the operator's settings or credentials.
+ * `signal` kills a build or pairing that still runs.
  */
-export async function openClient({ api, directory, model }) {
+export async function openClient({ api, directory, model, signal }) {
   if (process.platform === "win32")
     throw new Error("The joint run and its companion need a POSIX host")
   const at = (name) => join(directory, name)
@@ -283,6 +291,7 @@ export async function openClient({ api, directory, model }) {
     cwd: ROOT,
     env: { ...process.env, GOTOOLCHAIN: "local" },
     timeout: MINUTE,
+    signal,
   })
   const binary = at("dtx-agent")
   const build = ["build", "-trimpath", "-buildvcs=false", "-mod=readonly"]
@@ -296,6 +305,7 @@ export async function openClient({ api, directory, model }) {
       ...{ GOMODCACHE: modules, GOPATH: at("go"), GOCACHE: at("cache") },
     },
     timeout: 5 * MINUTE,
+    signal,
   })
 
   writeFileSync(
@@ -308,6 +318,8 @@ export async function openClient({ api, directory, model }) {
     PATH: at("no-programs"), // the companion looks for Docker, and must not find it
     DTX_AGENT_CONFIG_DIR: at("config"),
     DTX_AGENT_NO_UPDATE: "1",
+    HTTP_PROXY: NOWHERE,
+    HTTPS_PROXY: NOWHERE,
   }
   let child
   const ended = () => child.exitCode !== null || child.signalCode !== null
@@ -315,7 +327,7 @@ export async function openClient({ api, directory, model }) {
     /** Exchanges the code as a person does, and returns the ID of the new device. */
     async pair(code) {
       const args = ["pair", "--code-stdin", "--api", api]
-      await run("The pairing", binary, args, { env, timeout: MINUTE }, code)
+      await run("The pairing", binary, args, { env, timeout: MINUTE, signal }, code)
       const config = readFileSync(join(at("config"), "config.json"), "utf8")
       return JSON.parse(config).agentId
     },

@@ -88,9 +88,9 @@ function stage(changes = {}, client = {}) {
       return routes[name](seen)
     },
   }
-  async function open({ api, directory, model }) {
+  async function open({ api, directory, model, signal }) {
     assert.equal(api, API)
-    Object.assign(seen, { directory, model })
+    Object.assign(seen, { directory, model, signal })
     log.push("open")
     return {
       async pair(code) {
@@ -152,6 +152,41 @@ test("a refused setup is never reported as the paused job", async () => {
     await assert.rejects(act(), /BUDGET_PAUSED/, step)
     assert.equal(count(log, CHAT), 0, step)
   }
+})
+
+test("an answer without a reason is no refusal, and nothing is sent again", async () => {
+  const lost = () => {
+    throw new Error("socket hang up")
+  }
+  for (const [answer, problem] of [
+    [() => reply({ message: "Internal server error" }, 500), /no clear answer: 500/],
+    [() => reply(undefined, 502), /no clear answer: 502/],
+    [lost, /socket hang up/],
+  ]) {
+    const { act, log, seen } = stage({ [CHAT]: answer })
+    await assert.rejects(act(), problem)
+    assert.equal(count(log, CHAT), 1)
+    assert.equal(log.at(-1), "stop")
+    assert.equal(existsSync(seen.directory), false)
+  }
+})
+
+test("a run that Home ends also stops an unfinished setup", async () => {
+  const killed = []
+  const { act, seen } = stage(
+    {},
+    {
+      async pair() {
+        process.listeners("exit").at(-1)() // what process.exit runs
+        assert.equal(seen.signal.aborted, true)
+        assert.equal(existsSync(seen.directory), false)
+        throw new Error("ended")
+      },
+      kill: () => killed.push("companion"),
+    }
+  )
+  await assert.rejects(act(), /^Error: ended$/)
+  assert.deepEqual(killed, ["companion"])
 })
 
 test("reports work that happened in spite of a refusal", async () => {
@@ -296,7 +331,7 @@ else {
   const before = { ...process.env }
   Object.assign(process.env, {
     PATH: directory,
-    HTTPS_PROXY: "http://127.0.0.1:9",
+    HTTPS_PROXY: "http://proxy.example.invalid:3128",
     OPERATOR_SECRET: "private",
   })
   let client
@@ -328,6 +363,8 @@ else {
       PATH: at("no-programs"),
       DTX_AGENT_CONFIG_DIR: at("config"),
       DTX_AGENT_NO_UPDATE: "1",
+      HTTP_PROXY: "http://127.0.0.1:9",
+      HTTPS_PROXY: "http://127.0.0.1:9",
     })
     client.check()
     await client.stop()
@@ -337,6 +374,51 @@ else {
     for (const name of ["HTTPS_PROXY", "OPERATOR_SECRET"])
       if (before[name] === undefined) delete process.env[name]
     Object.assign(process.env, before)
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("a build that still runs is killed when the run ends", posix, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "dtx-joint-agent-test-"))
+  const file = join(directory, "build.pid")
+  const go = `#!${process.execPath}
+const fs = require("node:fs")
+if (process.argv[2] === "env") console.log("/modules")
+else {
+  const file = ${JSON.stringify(file)}
+  fs.writeFileSync(file + ".part", String(process.pid))
+  fs.renameSync(file + ".part", file)
+  setInterval(() => {}, 1000)
+}`
+  writeFileSync(join(directory, "go"), go, { mode: 0o700 })
+  const until = async (check) => {
+    for (let tries = 0; !check() && tries < 200; tries++) await delay(50)
+    assert.ok(check())
+  }
+  let pid
+  const gone = () => {
+    try {
+      return !process.kill(pid, 0)
+    } catch (error) {
+      return error.code === "ESRCH"
+    }
+  }
+  const { PATH } = process.env
+  process.env.PATH = directory
+  const ending = new AbortController()
+  try {
+    const model = "http://127.0.0.1:4011/v1"
+    const { signal } = ending
+    const opening = openClient({ api: API, directory, model, signal })
+    const refused = assert.rejects(opening, /^Error: The offline build failed:/)
+    await until(() => existsSync(file))
+    pid = Number(readFileSync(file, "utf8"))
+    ending.abort()
+    await refused
+    await until(gone)
+  } finally {
+    ending.abort()
+    process.env.PATH = PATH
     rmSync(directory, { recursive: true, force: true })
   }
 })
