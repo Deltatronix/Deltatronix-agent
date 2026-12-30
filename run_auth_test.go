@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -146,6 +147,26 @@ func TestRejectedHTTPHandshakeDoesNotCountAsConnected(t *testing.T) {
 		server.Close()
 		if connected || err == nil {
 			t.Fatalf("HTTP %d unexpectedly counted as a connected session", status)
+		}
+		if !strings.Contains(err.Error(), strconv.Itoa(status)) {
+			t.Errorf("refused handshake lost its status: %v", err)
+		}
+		if _, err := serve(context.Background(), Config{}, wsURL(server.URL)); err == nil || strings.Contains(err.Error(), strings.TrimPrefix(server.URL, "http://")) {
+			t.Errorf("unreachable server error must not name its address: %v", err)
+		}
+	}
+}
+
+func TestRevokeErrorsKeepServerTextAndAgentPrivate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "private-fixture", http.StatusBadGateway)
+	}))
+	cfg := Config{APIURL: server.URL, AgentID: "synthetic-device", AgentToken: "synthetic-token"}
+	refused := revokeAgent(context.Background(), cfg)
+	server.Close()
+	for _, err := range []error{refused, revokeAgent(context.Background(), cfg)} {
+		if err == nil || strings.Contains(err.Error(), "private-fixture") || strings.Contains(err.Error(), cfg.AgentID) {
+			t.Errorf("revoke error is missing or private: %v", err)
 		}
 	}
 }

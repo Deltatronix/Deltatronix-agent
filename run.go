@@ -39,7 +39,6 @@ func cmdRun(headless bool) error {
 	settings := loadLLMSettings()
 	setupLogging(settings)
 	llmBase = settings.BackendURL
-	log.Printf("LLM backend: %s", llmBase)
 
 	if !headless && !noDisplay() {
 		return runGUI() // opens the window; owns the connect loop; blocks until Quit
@@ -60,14 +59,30 @@ func connectForever(cfg Config) {
 	defer cancel()
 	go autoUpdate(ctx, restartHeadless)
 	connectLoop(ctx, cfg)
+	// A removed pairing ends the loop. Exiting would only make a service manager
+	// restart the agent and ask again every few seconds.
+	<-ctx.Done()
 }
 
 // connectLoop serves and reconnects with jittered backoff, broadcasting status
 // as the connection state changes, until ctx is cancelled. The GUI cancels ctx
 // (via supervisor.stop) to disconnect live; headless passes a background ctx.
+// It also returns when the pairing is gone, and leaves the saved config alone.
 func connectLoop(ctx context.Context, cfg Config) {
+	desk := deskFor(cfg)
+	jobSlot.Lock()
+	jobSlot.desk = desk
+	jobSlot.Unlock()
+	defer func() {
+		desk.close()
+		jobSlot.Lock()
+		if jobSlot.desk == desk {
+			jobSlot.desk = nil
+		}
+		jobSlot.Unlock()
+	}()
 	url := wsURL(cfg.APIURL)
-	log.Printf("dtx-agent starting; connecting to %s as agent %s", url, cfg.AgentID)
+	log.Printf("dtx-agent starting")
 	setStatus(statusConnecting)
 
 	backoff := backoffMin
@@ -79,13 +94,29 @@ func connectLoop(ctx context.Context, cfg Config) {
 		// An upgrade can precede application authentication or a policy rejection.
 		// Keep retrying transient backend failures, without resetting their backoff.
 		closeStatus := websocket.CloseStatus(err)
-		if connected && closeStatus != websocket.StatusCode(4401) && closeStatus != websocket.StatusPolicyViolation {
+		var refusal protocolRefusal
+		if connected && !errors.As(err, &refusal) && !slices.Contains(keepBackoff, closeStatus) {
 			backoff = backoffMin
 		}
-		if err != nil {
+		// Close reasons and transport errors can quote server text and addresses.
+		switch {
+		case closeStatus != -1:
+			log.Printf("connection ended: close status %d", closeStatus)
+		case connected && refusal != "":
+			log.Printf("connection ended: %v", refusal)
+		case connected:
+			log.Printf("connection ended: connection lost")
+		case err != nil:
 			log.Printf("connection ended: %v", err)
 		}
 		if ctx.Err() != nil {
+			return
+		}
+		// An older Backend also closes with 4401 after a passing fault. Only one that
+		// has opened a leased session keeps 1011 for that and means this code.
+		if closeStatus == closePairingGone && desk.isLeased() {
+			log.Printf("this pairing was removed: pair this computer again, then restart the agent")
+			setStatus(statusPairingGone)
 			return
 		}
 		setStatus(statusReconnecting)
@@ -149,6 +180,7 @@ type agent struct {
 
 	mu             sync.Mutex
 	visionModels   []string
+	visionJobID    string
 	configRevision uint64
 	configured     bool
 	advertised     bool    // whether a capabilities frame has been sent this connection
@@ -162,9 +194,17 @@ type agent struct {
 	nativeCap      bool
 	nativeReady    bool
 	jobs           map[string]context.CancelFunc
+	probed         chan struct{}                      // closed on the first advertisement; nil unless a photo job waits for it
+	refusals       map[[sha256.Size]byte]refusedRound // owned by the single active chat job
 
 	packRegistration *runnerRegistration
 	packRegistered   bool
+
+	desk     *leaseDesk      // leased jobs of this pairing; nil only in tests
+	leased   bool            // this connection has a leased session; its jobs are the desk's
+	routed   bool            // the first frame has chosen the protocol; read loop only
+	refused  protocolRefusal // why this side ended the connection; read loop only
+	lifetime *time.Timer     // closes the connection when its session runs out; read loop only
 }
 
 // Retain tombstones across reconnects, scoped to the exact pairing identity.
@@ -179,8 +219,13 @@ type chatReplayKey struct {
 	jobID   string
 }
 
+// pairingKey names one exact pairing without keeping its token.
+func pairingKey(cfg Config) [32]byte {
+	return sha256.Sum256([]byte(cfg.APIURL + "\x00" + cfg.AgentID + "\x00" + cfg.AgentToken))
+}
+
 func claimChatJob(cfg Config, jobID string, busy bool) string {
-	key := chatReplayKey{profile: sha256.Sum256([]byte(cfg.APIURL + "\x00" + cfg.AgentID + "\x00" + cfg.AgentToken)), jobID: jobID}
+	key := chatReplayKey{profile: pairingKey(cfg), jobID: jobID}
 	now := time.Now()
 	chatReplay.Lock()
 	defer chatReplay.Unlock()
@@ -208,22 +253,37 @@ func serve(parent context.Context, cfg Config, url string) (connected bool, err 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + cfg.AgentToken}},
+	// The transport header only says that this companion can take leases. The first
+	// frame of the server chooses, so an older installation is served as before.
+	conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		HTTPClient: apiHTTP,
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + cfg.AgentToken}, "X-DTX-Transport": {"1"}},
 	})
 	if err != nil {
-		return false, err
+		if resp != nil {
+			return false, fmt.Errorf("handshake refused with HTTP status %d", resp.StatusCode)
+		}
+		return false, errors.New("compute server unreachable")
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 	log.Printf("connected")
 	setStatus("Connected")
 
-	recoveryErr := reconcileNativeContainers(ctx, cfg.AgentID)
+	desk := deskFor(cfg)
+	desk.begin(parent)
+	// Recovery removes every container of this pairing, also that of a leased job
+	// which is still running from the last connection.
+	var recoveryErr error
+	if !desk.running() {
+		if recoveryErr = reconcileNativeContainers(ctx, cfg.AgentID); recoveryErr == nil {
+			desk.setUnclean(false)
+		}
+	}
 	if recoveryErr != nil {
 		log.Printf("native recovery unavailable: %v", recoveryErr)
 	}
-	a := &agent{nativeReady: recoveryErr == nil, cfg: cfg, conn: conn, ctx: ctx, settings: loadLLMSettings(), jobs: map[string]context.CancelFunc{}, probeRequested: make(chan struct{}, 1)}
+	a := &agent{desk: desk, nativeReady: recoveryErr == nil, cfg: cfg, conn: conn, ctx: ctx, settings: loadLLMSettings(), jobs: map[string]context.CancelFunc{}, probeRequested: make(chan struct{}, 1)}
 	// A self-update restarts only while this connection's job slot is free.
 	jobSlot.Lock()
 	jobSlot.a = a
@@ -236,11 +296,24 @@ func serve(parent context.Context, cfg Config, url string) (connected bool, err 
 		jobSlot.Unlock()
 	}()
 	defer func() { cancel(); a.jobsWG.Wait() }()
+	defer func() {
+		if a.lifetime != nil {
+			a.lifetime.Stop()
+		}
+		desk.detach(a)
+	}()
 	a.launchJob(a.reprobeLoop)
 
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
+			if a.refused != "" {
+				return true, a.refused
+			}
+			switch websocket.CloseStatus(err) {
+			case closePairingGone, closeSessionEnded:
+				desk.abandon()
+			}
 			return true, err
 		}
 		a.dispatch(data)
@@ -257,17 +330,20 @@ func (a *agent) send(v any) {
 func (a *agent) sendLocked(v any) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		log.Printf("marshal frame: %v", err)
+		log.Printf("marshal frame failed")
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
 	if err := a.conn.Write(ctx, websocket.MessageText, b); err != nil {
-		log.Printf("write frame: %v", err)
+		log.Printf("write frame failed")
 	}
 }
 
 func (a *agent) dispatch(data []byte) {
+	if a.dispatchLeased(data) {
+		return
+	}
 	if a.onPackRunnerFrame(data) {
 		return
 	}
@@ -340,6 +416,10 @@ func (a *agent) dispatch(data []byte) {
 	var f Frame
 	if err := json.Unmarshal(data, &f); err != nil {
 		log.Printf("bad compute frame")
+		// The backend holds this device's slot until an assignment gets a result.
+		if header.Type == "job.assign" || header.Type == "LLM_VISION" {
+			reject(visionInvalidRequest)
+		}
 		return
 	}
 	switch routeFrame(f) {
@@ -348,8 +428,20 @@ func (a *agent) dispatch(data []byte) {
 	case kindCancel:
 		a.cancelJob(f.JobID)
 	case kindAssign:
-		a.runJob(f.JobID, f.Payload, nil)
+		// Strictly decode only the vision payload. This also supports the
+		// older assignment spelling without accepting unknown model actions.
+		var payload VisionPayload
+		if !validChatName(f.JobID, 128) || decodeChatJSON(native.Payload, &payload) != nil ||
+			!validChatName(payload.Model, 200) || payload.Prompt == "" || len(payload.Files) != 1 ||
+			len(payload.ResponseSchema) == 0 {
+			reject(visionInvalidRequest)
+			return
+		}
+		a.runJob(f.JobID, &payload, nil)
 	default:
+		if f.Payload != nil {
+			reject("UNSUPPORTED_JOB_TYPE")
+		}
 		log.Printf("ignoring unknown compute frame")
 	}
 }
@@ -357,6 +449,10 @@ func (a *agent) dispatch(data []byte) {
 func (a *agent) onConfig(visionModels []string) {
 	a.mu.Lock()
 	firstConfig := !a.configured
+	if !slices.Equal(a.visionModels, visionModels) && a.visionJobID != "" {
+		// A previous vision capability no longer grants this job execution.
+		a.jobs[a.visionJobID]()
+	}
 	a.visionModels = visionModels
 	a.configRevision++
 	a.configured = true
@@ -367,6 +463,10 @@ func (a *agent) onConfig(visionModels []string) {
 		a.launchJob(a.runAutomaticPack)
 		a.launchJob(a.packFoamLoop)
 	}
+	a.requestProbe()
+}
+
+func (a *agent) requestProbe() {
 	select {
 	case a.probeRequested <- struct{}{}:
 	default:
@@ -396,9 +496,12 @@ func (a *agent) reprobeLoop() {
 // advertisement or whenever a verified vision/chat capability changes.
 func (a *agent) probeAndAdvertise() {
 	a.mu.Lock()
-	if !a.configured || a.busy {
+	if !a.configured || a.busy || a.desk.holding() {
 		a.mu.Unlock()
 		return // wait for the server's config frame before deciding
+	}
+	if a.desk.isUnclean() {
+		a.nativeReady = false // a leased Shape job left something behind
 	}
 	models := a.visionModels
 	revision := a.configRevision
@@ -420,7 +523,7 @@ func (a *agent) probeAndAdvertise() {
 			ratio, err := probeLocalChat(probeCtx, a.settings, listed)
 			hasChat, bytesPerToken = err == nil, ratio
 			if err != nil {
-				log.Printf("local chat unavailable for %s: %v", a.settings.ChatModel, err)
+				log.Printf("local chat probe failed")
 			}
 		}
 	}
@@ -430,10 +533,13 @@ func (a *agent) probeAndAdvertise() {
 
 	a.mu.Lock()
 	ready := a.nativeReady
-	busy := a.busy // a job may have started since the check above
+	busy := a.busy || a.desk.holding() // a job may have started since the check above
 	a.mu.Unlock()
 	if !ready && !busy {
 		ready = reconcileNativeContainers(a.ctx, a.cfg.AgentID) == nil
+		if ready {
+			a.desk.setUnclean(false)
+		}
 		a.mu.Lock()
 		a.nativeReady = ready
 		a.mu.Unlock()
@@ -471,35 +577,52 @@ func (a *agent) probeAndAdvertise() {
 		a.mu.Unlock()
 		return
 	}
-	changed := !a.advertised || has != a.lastCap || hasChat != a.chatReady || nativeAvailable != a.nativeCap
+	first := !a.advertised
+	changed := first || has != a.lastCap || hasChat != a.chatReady || nativeAvailable != a.nativeCap
 	a.lastCap = has
 	a.chatReady = hasChat
 	a.chatProbed = chatInstalled
 	a.bytesPerToken = bytesPerToken
 	a.nativeCap = nativeAvailable
 	a.advertised = true
+	if a.probed != nil {
+		close(a.probed)
+		a.probed = nil
+	}
 	a.mu.Unlock()
 
-	if !changed {
-		return
+	if changed {
+		a.sendCapabilities(first)
 	}
+}
+
+// sendCapabilities requires writeMu. The first frame of a leased connection also
+// says which job survived the last one; nothing is assigned before it.
+func (a *agent) sendCapabilities(first bool) {
 	frame := map[string]any{"type": "capabilities", "version": version}
 	caps := []string{}
-	if has {
+	a.mu.Lock()
+	leased := a.leased
+	if a.lastCap {
 		caps = []string{"llm.vision"}
 	}
-	if hasChat {
+	if a.chatReady {
 		caps = append(caps, "llm.chat")
 		// A dispatcher needs the exact model and context cap to build a job.
-		frame["chat"] = map[string]any{"model": a.settings.ChatModel, "contextTokens": a.settings.ChatContextTokens, "bytesPerToken": bytesPerToken}
+		frame["chat"] = map[string]any{"model": a.settings.ChatModel, "contextTokens": a.settings.ChatContextTokens, "bytesPerToken": a.bytesPerToken}
 	}
-	if nativeAvailable {
-		caps = append(caps,
-			"shape.native.v1", "shape.assembly.v1", "shape.pcb-fit.v1",
-			"shape.assembly.occupancy.v1", "shape.assembly.configured.v1",
-		)
+	if a.nativeCap {
+		caps = append(caps, "shape.native.v1")
+		// Assemblies and PCB fits read other documents, which no lease covers yet.
+		if !leased {
+			caps = append(caps, "shape.assembly.v1", "shape.pcb-fit.v1", "shape.assembly.occupancy.v1", "shape.assembly.configured.v1")
+		}
 	}
+	a.mu.Unlock()
 	frame["capabilities"] = caps
+	if leased && first {
+		frame["leases"] = a.desk.attach(a)
+	}
 	log.Printf("advertising capabilities: %v", caps)
 	a.sendLocked(frame)
 }
@@ -516,10 +639,74 @@ func (a *agent) cancelJob(jobID string) {
 	}
 }
 
+// Home shows a failed photo job's error as is, so each code carries fixed text.
+const (
+	visionInvalidRequest   = "VISION_INVALID_REQUEST: the photo request was malformed"
+	visionModelUnavailable = "VISION_MODEL_UNAVAILABLE: install or load a compatible vision model on the paired computer, then try again"
+	visionCancelled        = "VISION_CANCELLED: the photo request was stopped"
+)
+
+// visionRefusal says why a photo job cannot take the slot, or "". Requires mu.
+func (a *agent) visionRefusal(p *VisionPayload) string {
+	switch {
+	case !a.lastCap || !slices.Contains(a.visionModels, p.Model):
+		return visionModelUnavailable
+	case a.busy:
+		return "agent busy: one job at a time"
+	}
+	return ""
+}
+
+// holdVision keeps a photo job that arrived before this connection's first
+// advertisement. On reconnect the backend assigns queued photos from the stored
+// llm.vision before it sends config, and a refusal would fail them for good.
+// The job stays cancellable and unaccepted. Requires mu; releases it.
+func (a *agent) holdVision(jobID string, p *VisionPayload) {
+	if a.probed == nil {
+		a.probed = make(chan struct{})
+	}
+	probed := a.probed
+	jctx, cancel := context.WithCancel(a.ctx)
+	a.jobs[jobID] = cancel
+	a.mu.Unlock()
+	a.launchJob(func() {
+		select {
+		case <-probed:
+		case <-jctx.Done():
+		}
+		a.mu.Lock()
+		refusal := a.visionRefusal(p)
+		if jctx.Err() != nil {
+			refusal = visionCancelled
+		}
+		if refusal != "" {
+			delete(a.jobs, jobID)
+			a.mu.Unlock()
+			cancel()
+			a.send(resultFrame(jobID, nil, refusal))
+			return
+		}
+		a.busy, a.visionJobID = true, jobID
+		a.mu.Unlock()
+		a.executeJob(jobID, p, nil, jctx, cancel)
+	})
+}
+
 // runJob admits vision and chat to the same cancellable slot before returning
 // to the read loop, so an immediately following job.cancel cannot miss the job.
 func (a *agent) runJob(jobID string, p *VisionPayload, chatJob *chatAssignment) {
 	a.mu.Lock()
+	if chatJob == nil && !a.advertised {
+		a.holdVision(jobID, p)
+		return
+	}
+	if chatJob == nil {
+		if refusal := a.visionRefusal(p); refusal != "" {
+			a.mu.Unlock()
+			a.send(resultFrame(jobID, nil, refusal))
+			return
+		}
+	}
 	if chatJob != nil && !a.advertised {
 		// The backend restores llm.chat on reconnect, before this connection's
 		// tool probe (up to chatTimeout) has answered.
@@ -547,6 +734,9 @@ func (a *agent) runJob(jobID string, p *VisionPayload, chatJob *chatAssignment) 
 	a.busy = true
 	jctx, cancel := context.WithCancel(a.ctx)
 	a.jobs[jobID] = cancel
+	if chatJob == nil {
+		a.visionJobID = jobID
+	}
 	a.mu.Unlock()
 	a.launchJob(func() { a.executeJob(jobID, p, chatJob, jctx, cancel) })
 }
@@ -561,6 +751,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 			cancel()
 			a.busy = false
 			delete(a.jobs, jobID)
+			a.visionJobID = ""
 			a.mu.Unlock()
 		})
 		return terminalErr
@@ -572,13 +763,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 		limit := min(time.Until(chatJob.ExpiresAt), chatTimeout)
 		ctx, stop := context.WithTimeout(jctx, limit)
 		defer stop()
-		installed, err := probeModelsAt(ctx, strings.TrimRight(a.settings.BackendURL, "/"), localChatHTTP)
-		var result json.RawMessage
-		if err != nil || !slices.Contains(installed, chatJob.Payload.Model) {
-			err = errors.New("CHAT_MODEL_UNAVAILABLE: selected model is no longer installed")
-		} else {
-			result, err = runLocalChat(ctx, a.settings, chatJob.Payload)
-		}
+		result, err := a.answerChat(ctx, chatJob.Payload)
 		// Completion and job.cancel share the same transition under a.mu.
 		terminalErr := finish(ctx)
 		if errors.Is(terminalErr, context.Canceled) {
@@ -587,7 +772,7 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 		if errors.Is(terminalErr, context.DeadlineExceeded) {
 			// The device took the job; its model ran out of time. The backend's
 			// CHAT_EXPIRED means the job was never picked up.
-			err = fmt.Errorf("CHAT_LOCAL_TIMEOUT: the local model did not finish within %d s", int(limit.Round(time.Second)/time.Second))
+			err = localTimeout("CHAT_LOCAL_TIMEOUT", limit)
 		}
 		if err != nil {
 			a.send(resultFrame(jobID, nil, err.Error()))
@@ -596,43 +781,75 @@ func (a *agent) executeJob(jobID string, p *VisionPayload, chatJob *chatAssignme
 		}
 		return
 	}
-	log.Printf("vision job accepted")
-
-	// The server names its preferred model blind; substitute what's installed.
-	if p != nil {
-		a.mu.Lock()
-		acceptable := a.visionModels
-		a.mu.Unlock()
-		if installed, probeErr := probeModels(jctx); probeErr == nil {
-			if picked := pickModel(p.Model, installed, acceptable); picked != p.Model {
-				log.Printf("job %s: model %q not installed, running %q", jobID, p.Model, picked)
-				p.Model = picked
-			}
+	ctx, stop := context.WithTimeout(jctx, chatTimeout)
+	defer stop()
+	result, err := a.answerPhoto(ctx, p, func(f VisionFile) ([]byte, error) {
+		b, err := download(ctx, f.URL)
+		if err != nil {
+			return nil, errPhotoRead
 		}
+		// The model server decides about a type this companion cannot measure.
+		if _, err := checkPhoto(b, legacyPhoto); err == errPhotoLimit {
+			return nil, err
+		}
+		return b, nil
+	})
+	// Serialize completion with job.cancel just as for tool chat. Never
+	// return raw provider or download errors in a result frame or a log.
+	switch finish(ctx) {
+	case context.Canceled:
+		err = errors.New(visionCancelled)
+	case context.DeadlineExceeded:
+		err = localTimeout("VISION_LOCAL_TIMEOUT", chatTimeout)
 	}
-
-	result, err := doVision(jctx, p)
 	if err != nil {
-		log.Printf("job %s failed: %v", jobID, err)
 		a.send(resultFrame(jobID, nil, err.Error()))
 		return
 	}
-	log.Printf("job %s done", jobID)
 	a.send(resultFrame(jobID, result, ""))
 }
 
-// doVision downloads the payload images and runs them through Ollama.
-func doVision(ctx context.Context, p *VisionPayload) (json.RawMessage, error) {
-	if p == nil {
-		return nil, errors.New("assignment had no payload")
+func localTimeout(code string, limit time.Duration) error {
+	return fmt.Errorf("%s: the local model did not finish within %d s", code, int(limit.Round(time.Second)/time.Second))
+}
+
+// answerChat runs one chat round on the selected model, if it is still installed.
+func (a *agent) answerChat(ctx context.Context, p chatPayload) (json.RawMessage, error) {
+	installed, err := probeModelsAt(ctx, strings.TrimRight(a.settings.BackendURL, "/"), localChatHTTP)
+	if err != nil || !slices.Contains(installed, p.Model) {
+		return nil, errors.New("CHAT_MODEL_UNAVAILABLE: selected model is no longer installed")
 	}
+	return a.runLocalChat(ctx, p)
+}
+
+// answerPhoto reads one photo with an acceptable installed model.
+func (a *agent) answerPhoto(ctx context.Context, p *VisionPayload, load func(VisionFile) ([]byte, error)) (json.RawMessage, error) {
+	a.mu.Lock()
+	acceptable := a.visionModels
+	a.mu.Unlock()
+	installed, err := probeModels(ctx)
+	if err != nil || !slices.Contains(acceptable, p.Model) || !hasVisionModel(installed, acceptable) {
+		return nil, errors.New(visionModelUnavailable)
+	}
+	p.Model = pickModel(p.Model, installed, acceptable)
+	return doVision(ctx, p, load)
+}
+
+// doVision loads the payload images and runs them through Ollama.
+func doVision(ctx context.Context, p *VisionPayload, load func(VisionFile) ([]byte, error)) (json.RawMessage, error) {
 	images := make([]string, 0, len(p.Files))
 	for _, f := range p.Files {
-		b, err := download(ctx, f.URL)
+		b, err := load(f)
 		if err != nil {
-			return nil, fmt.Errorf("download %s: %w", f.URL, err)
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err // do not decode for a job that has ended
 		}
 		img := toOllamaImage(b)
+		if len(img) > maxModelImage {
+			return nil, errPhotoLimit
+		}
 		uri := "data:" + http.DetectContentType(img) + ";base64," + base64.StdEncoding.EncodeToString(img)
 		images = append(images, uri)
 	}
@@ -644,15 +861,15 @@ func download(ctx context.Context, url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := apiHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status %s", resp.Status)
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > int64(legacyPhoto.bytes) {
+		return nil, fmt.Errorf("status %s or a photo over the limit", resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, int64(legacyPhoto.bytes)+1)) // checkPhoto refuses the extra byte
 }
 
 // Register before scheduling so a disconnected reader can safely join every job.

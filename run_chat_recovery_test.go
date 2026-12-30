@@ -190,3 +190,78 @@ func TestPairedChatSlowModelIsALocalTimeout(t *testing.T) {
 		t.Fatalf("want CHAT_LOCAL_TIMEOUT, got ok=%v error=%q", reply.OK, reply.Error)
 	}
 }
+
+// The editors' runtime re-encodes the answer it replays and moves its closing
+// observations message past the round.
+func TestRefusedCallRejoinsTheRuntimeReplay(t *testing.T) {
+	message := func(role, content string) chatMessage {
+		return chatMessage{Role: role, Content: json.RawMessage(content)}
+	}
+	round := func(content, args string) chatMessage {
+		m := message("assistant", content)
+		call := chatToolCall{ID: "good", Type: "function"}
+		call.Function.Name, call.Function.Arguments = "inspect_component", args
+		m.ToolCalls = []chatToolCall{call}
+		return m
+	}
+	prompt := message("user", `"Inspect U7."`)
+	result := toolText("good", "ok")
+	for _, c := range []struct {
+		name           string
+		sent           []chatMessage
+		answer, replay chatMessage
+		before         []chatMessage
+		want           int
+	}{
+		{"re-encoded", []chatMessage{prompt}, round(`""`, `{"reference": "R1\/R2", "n": 1.0}`), round(`null`, `{"n":1,"reference":"R1/R2"}`), []chatMessage{prompt}, 1},
+		{"escaped text", []chatMessage{prompt}, round(`"R1\/R2"`, `{}`), round(`"R1/R2"`, `{}`), []chatMessage{prompt}, 1},
+		{"first round observations", []chatMessage{prompt, message("user", `"revision 1"`)}, round(`null`, `{}`), round(`null`, `{}`), []chatMessage{prompt}, 1},
+		{"later round observations", []chatMessage{prompt, round(`null`, `{"a":1}`), result, message("user", `"revision 2"`)}, round(`null`, `{}`), round(`null`, `{}`),
+			[]chatMessage{prompt, round(`null`, `{"a":1}`), result}, 1},
+		{"other arguments", []chatMessage{prompt}, round(`null`, `{"reference":"U7"}`), round(`null`, `{"reference":"U8"}`), []chatMessage{prompt}, 0},
+		{"other prompt", []chatMessage{prompt, message("user", `"revision 1"`)}, round(`null`, `{}`), round(`null`, `{}`), []chatMessage{message("user", `"Inspect U8."`)}, 0},
+		{"prompt left out", []chatMessage{prompt, message("assistant", `"Done."`), message("user", `"Next."`)}, round(`null`, `{}`), round(`null`, `{}`),
+			[]chatMessage{prompt, message("assistant", `"Done."`)}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var a agent
+			a.keepRefusedCalls(chatPayload{Model: "model", Messages: c.sent}, c.answer, []chatToolCall{{ID: "bad"}}, []chatMessage{toolText("bad", "Not run: fixture")})
+			next := chatPayload{Model: "model", Messages: append(append([]chatMessage(nil), c.before...), c.replay, result, message("user", `"revision 3"`))}
+			if got := len(toolErrorsIn(a.withRefusedCalls(next))); got != c.want {
+				t.Fatalf("got %d refusals, want %d", got, c.want)
+			}
+		})
+	}
+}
+
+func TestRefusalsStayOnPairedConnectionAndExactHistory(t *testing.T) {
+	var connection, other agent
+	p := chatPayload{Model: "model", Messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"private-fixture"`)}}}
+	answer := chatMessage{Role: "assistant", Content: json.RawMessage("null"), ToolCalls: []chatToolCall{{ID: "reused"}}}
+	connection.keepRefusedCalls(p, answer, []chatToolCall{{ID: "bad"}}, []chatMessage{toolText("bad", "Not run: private-fixture")})
+	next := p
+	next.Messages = append(next.Messages, answer)
+	if len(toolErrorsIn(connection.withRefusedCalls(next))) != 1 {
+		t.Fatal("missing same-turn refusal")
+	}
+	if len(toolErrorsIn(other.withRefusedCalls(next))) != 0 {
+		t.Fatal("refusal survived a different connection")
+	}
+	changed := next
+	changed.Messages = []chatMessage{{Role: "user", Content: json.RawMessage(`"other"`)}, answer}
+	if len(toolErrorsIn(connection.withRefusedCalls(changed))) != 0 {
+		t.Fatal("call ID crossed unrelated histories")
+	}
+	changed = next
+	changed.Tools = []chatTool{{Type: "function"}}
+	if len(toolErrorsIn(connection.withRefusedCalls(changed))) != 0 {
+		t.Fatal("call ID crossed different tool permissions")
+	}
+	key := roundKey(p, answer)
+	expired := connection.refusals[key]
+	expired.expiresAt = time.Now().Add(-time.Second)
+	connection.refusals[key] = expired
+	if len(toolErrorsIn(connection.withRefusedCalls(next))) != 0 || len(connection.refusals) != 0 {
+		t.Fatal("expired refusal replayed")
+	}
+}

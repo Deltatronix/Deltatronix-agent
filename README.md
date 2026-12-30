@@ -160,12 +160,16 @@ models in its logs. Install a model requested by the agent; with Ollama, use
 Keep the model server and agent running while you use local AI features in
 Deltatronix. The agent retries automatically if a connection is interrupted.
 Retries use jittered backoff from one to sixty seconds. Authentication rejection
-(WebSocket 4401) and policy/rate-limit rejection (1008) retain that backoff even if
-the WebSocket upgrade succeeded. Temporary backend failures can also reject
-authentication, so the agent keeps retrying instead of deleting its pairing.
+(WebSocket 4401), policy/rate-limit rejection (1008) and closes that name a passing
+fault retain that backoff even if the WebSocket upgrade succeeded. Temporary
+failures of an older backend can also reject authentication, so the agent keeps
+retrying instead of deleting its pairing. Once an installation uses
+[leased jobs](docs/leased-compute.md), 4401 means that the pairing was removed: the
+agent stops and shows **Pairing removed**.
 If the pairing was revoked, get a new code, pair again and restart the headless
 agent; in the desktop app, use Disconnect and then Pair. Each ended connection
-cancels and joins its jobs before the connect loop retries.
+cancels and joins its jobs before the connect loop retries. A leased job instead
+continues through a short disconnect until its lease ends.
 
 ## Local Shape execution
 
@@ -249,7 +253,11 @@ Default locations:
   creates it on first run. Edit it through **Settings**, or directly for a
   headless setup, then restart the agent.
 - **`config.json`** stores your pairing credentials. Keep it private and out of
-  your fork or commits.
+  your fork or commits. The agent adds `"leased": true` when the installation
+  first uses [leased jobs](docs/leased-compute.md), so the file must be writable
+  then.
+- **`shape-runtime/`** holds the last signed Shape runtime of a leased job. You can
+  delete it; the next job downloads it again.
 - **`dtx-agent.log`** contains runtime logs by default. Desktop users can also
   view logs in **Settings**.
 
@@ -284,7 +292,22 @@ Restart after editing. The GUI preserves these two keys when saving settings;
 edit them in the file. Empty model and zero cap disable chat. Missing, invalid,
 or uninstalled selections never pick another model. Chat accepts only loopback
 HTTP(S) `/v1` servers, disables HTTP proxies and rejects redirects. Existing
-vision model matching and substitution stay unchanged.
+vision model matching and substitution still work for installed models.
+
+Vision requires a fresh capability advertisement and a compatible installed
+model at dispatch. The backend assigns queued photos as soon as the companion
+reconnects, so a photo job that arrives before the first advertisement waits for
+it. The existing storage job sends one photo to the configured vision server.
+Choose a server you trust. Requests to it never use an HTTP proxy from the
+environment. A photo is limited to 25 MiB, 64 megapixels and 16,384 pixels a side
+before it is decoded, and to less for a [leased job](docs/leased-compute.md#bytes).
+Model listing, photo retrieval and vision requests
+share one 180-second limit and reject redirects. Provider errors return a code and, when
+available, a numeric HTTP status. They exclude model inputs and photo URLs.
+A vision answer must be a single JSON object within the 256 KiB result limit.
+Tool calls are refused. The Backend still checks the task-specific schema.
+Home creates avatars and project covers on the server. Pairing this companion
+does not authorize those actions or give it access to Connect AI credentials.
 
 The companion advertises `llm.chat` only after listing the selected installed
 model and receiving one valid scripted tool call from it. That probe runs real
@@ -292,7 +315,7 @@ inference, so it runs once per connection and again only after the selected
 model leaves and returns to the `/models` listing; the 60-second recheck only
 lists models. The probe allows 1,024 output tokens so a thinking model (for example
 `qwen3:8b`) can reason before its call. A failed probe leaves chat unavailable
-until the next connection and logs why. A chat job that arrives before this
+until the next connection and logs a generic failure. A chat job that arrives before this
 connection's probe has answered (the backend restores `llm.chat` on reconnect)
 fails with `CHAT_PROBE_PENDING`, so the editor asks the user to try again
 instead of reporting a lost model.
@@ -334,7 +357,10 @@ wrong type reach the browser, which returns a recoverable refusal to the model.
 A call that fails the companion's check does not fail the job: the model sees
 why as that call's tool error. A round with valid calls returns only those, and
 the refused calls rejoin the round, with their errors, when a later job of the
-turn replays it (kept in memory for one hour). A round with no valid call is
+turn replays it. The notes expire after an hour or when the connection ends.
+Replays must match the model, offered tools, preceding conversation and
+returned message. JSON spelling may differ, and the editor's closing message of
+current observations may change. A round with no valid call is
 answered with its errors and asked again, at most twice, before the job fails
 with `CHAT_INVALID_TOOL_CALL`.
 A completion that stops at `maxTokens` (`finish_reason: "length"`) fails with
@@ -362,7 +388,7 @@ private reasoning fields are omitted. Raw messages, arguments and tokens are
 not logged.
 
 One shared slot handles vision and chat jobs. Cancellation, expiry, unpairing
-and connection loss abort in-flight chat HTTP requests. Accepted chat job IDs
+and connection loss abort in-flight model requests. Accepted chat job IDs
 remain blocked for one hour across reconnects under the same API URL, agent ID
 and pairing token. The process retains at most 4,096 tombstones and refuses new
 jobs when full, rather than evicting unexpired protection. This is process-local
@@ -420,10 +446,15 @@ Run the tests with:
 go test ./...
 ```
 
+[`scripts/joint-budget.mjs`](docs/joint-budget.md) drives one paired job for the
+joint checks of Home. Its own tests need Node:
+`node --test scripts/joint-budget.test.mjs`.
+
 The [`Dockerfile`](Dockerfile) builds a headless container. Mount your paired
 `config.json` and your `llm.txt` in `/home/nonroot/.config/dtx-agent/`. Set
 `backend_url` to a model server address the container can reach; inside a
-container, `localhost` refers to the container itself.
+container, `localhost` refers to the container itself. For an installation with
+leased jobs, mount `config.json` writable or add `"leased": true` to it.
 
 ### Releasing
 
